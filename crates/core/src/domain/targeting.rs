@@ -91,6 +91,8 @@ mod tests {
             boss_targetable: true,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         }
     }
 
@@ -102,6 +104,9 @@ mod tests {
             target_slot_ids: target_slot_ids.iter().map(|s| s.to_string()).collect(),
             no_full_heal_slot_ids: vec![],
             observed_damage: vec![],
+            overrides: Default::default(),
+            label: None,
+            series: None,
         }
     }
 

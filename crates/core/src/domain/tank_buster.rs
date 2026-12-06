@@ -1,6 +1,6 @@
 //! Tank busters: boss abilities that land on tanks only. The pure rules -- who a hit
-//! reaches, how many slots a placement must pick, where a multi-hit placement puts
-//! its follow-up hits.
+//! reaches, how many slots a placement must pick, how many hits a new placement of
+//! the type lands.
 
 use super::{
     targeting::TargetingCounts,
@@ -66,17 +66,21 @@ pub fn picker_excluded_slot_ids(ty: &BossAbilityType, roster: &[PlayerSlot]) -> 
         .collect()
 }
 
-/// Effect times of the follow-up hits of a placement at `effect_time` (the first hit's
-/// own time not included). Hits after the fight's End are left out.
-pub fn follow_up_times(ty: Option<&BossAbilityType>, effect_time: f64, fight_end: f64) -> Vec<f64> {
-    let Some(tb) = ty.and_then(|t| t.tank_buster) else {
-        return Vec::new();
+/// The hit count and spacing of a type's placements: the tank buster's own series for a
+/// buster, the multi-hit series for any other ability, `None` for a single hit.
+pub fn hit_series(ty: &BossAbilityType) -> Option<(u8, f64)> {
+    let (hits, spacing) = match (ty.tank_buster, ty.multi_hit) {
+        (Some(tb), _) => {
+            let tb = tb.clamped();
+            (tb.hits, tb.hit_spacing_sec)
+        }
+        (None, Some(mh)) => {
+            let mh = mh.clamped();
+            (mh.hits, mh.hit_spacing_sec)
+        }
+        (None, None) => return None,
     };
-    let tb = tb.clamped();
-    (1..tb.hits)
-        .map(|i| effect_time + f64::from(i) * tb.hit_spacing_sec)
-        .take_while(|t| *t <= fight_end)
-        .collect()
+    (hits > 1).then_some((hits, spacing))
 }
 
 /// A one-line summary: `Targeted · both tanks`, `Stack · one tank`, with `· 3 hits` when
@@ -99,20 +103,10 @@ pub fn tank_buster_summary(ty: &BossAbilityType) -> Option<String> {
     })
 }
 
-/// The short tag: `tank buster`, or `tank buster · 3 hits` for a multi-hit one.
-pub fn tank_buster_tag(ty: &BossAbilityType) -> Option<String> {
-    let tb = ty.tank_buster?;
-    Some(if tb.hits > 1 {
-        format!("tank buster · {} hits", tb.hits)
-    } else {
-        "tank buster".to_string()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::types::{DamageType, Job, JobOrUnset};
+    use crate::domain::types::{DamageType, Job, JobOrUnset, MultiHit};
 
     fn slot(id: &str, job: Job) -> PlayerSlot {
         PlayerSlot::new(id.to_string(), JobOrUnset::Job(job))
@@ -137,6 +131,8 @@ mod tests {
             boss_targetable: true,
             tank_buster,
             description: None,
+            alias: None,
+            multi_hit: None,
         }
     }
 
@@ -177,17 +173,28 @@ mod tests {
     }
 
     #[test]
-    fn follow_up_hits_are_spaced_and_stop_at_the_end() {
-        let tb = TankBuster {
-            all_tanks: true,
-            hits: 4,
-            hit_spacing_sec: 3.0,
-        };
-        let t = ty(Some(tb), TargetPattern::Targeted);
-        assert_eq!(follow_up_times(Some(&t), 10.0, 100.0), [13.0, 16.0, 19.0]);
-        assert_eq!(follow_up_times(Some(&t), 10.0, 16.0), [13.0, 16.0]);
-        assert!(follow_up_times(Some(&ty(None, TargetPattern::Targeted)), 10.0, 100.0).is_empty());
-        assert!(follow_up_times(None, 10.0, 100.0).is_empty());
+    fn hit_series_reads_the_buster_or_the_multi_hit_series() {
+        let mut plain = ty(None, TargetPattern::Raidwide);
+        assert_eq!(hit_series(&plain), None);
+        plain.multi_hit = Some(MultiHit {
+            hits: 3,
+            hit_spacing_sec: 4.0,
+        });
+        assert_eq!(hit_series(&plain), Some((3, 4.0)));
+
+        let buster = ty(
+            Some(TankBuster {
+                all_tanks: true,
+                hits: 2,
+                hit_spacing_sec: 3.0,
+            }),
+            TargetPattern::Targeted,
+        );
+        assert_eq!(hit_series(&buster), Some((2, 3.0)));
+        assert_eq!(
+            hit_series(&ty(Some(TankBuster::DEFAULT), TargetPattern::Targeted)),
+            None
+        );
     }
 
     #[test]
@@ -220,13 +227,5 @@ mod tests {
             Some("tank buster · shared · both tanks · 2 hits")
         );
         assert_eq!(tank_buster_summary(&ty(None, TargetPattern::Stack)), None);
-        assert_eq!(
-            tank_buster_tag(&ty(Some(tb), TargetPattern::Stack)).as_deref(),
-            Some("tank buster · 2 hits")
-        );
-        assert_eq!(
-            tank_buster_tag(&ty(Some(TankBuster::DEFAULT), TargetPattern::Stack)).as_deref(),
-            Some("tank buster")
-        );
     }
 }

@@ -7,53 +7,91 @@
 //! live and the choice sticks.
 //!
 //! Layout: header with the title and the `×` button (focused on open), a two-pane body (the
-//! 280px options column and the preview) and the footer with the character count, Copy and
-//! Close. Option groups are drawn as a bordered box whose top border runs through the middle
+//! scrolling 300px options column and the preview) and the footer with the character count,
+//! Copy, Save as .md and Close. The view filters (phase, mitigation, tank busters, hits,
+//! names, lead time) use the same toggles and select as the Simple toolbar. Option groups are drawn as a bordered box whose top border runs through the middle
 //! of the legend. The radios of the Attribution group are 13px (ring + 7px dot) with the
 //! standard arrow-key group behaviour of radio buttons.
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui::{
     div, prelude::*, px, AnyElement, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable as _, FontWeight, IntoElement, KeyDownEvent, Render, SharedString, Subscription,
-    Window,
+    Focusable as _, FontWeight, IntoElement, KeyDownEvent, Render, Subscription, Window,
 };
-use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::{
+    input::{Textarea, TextareaState},
+    scroll::ScrollableElement as _,
+};
 
 use ffxiv_timeline_core::{
+    domain::boss_ability_name::AliasDisplay,
     logic::{
+        share_image::sanitize_filename,
         share_markdown::{render_share_markdown, ShareSlice},
         share_modal::{
             build_share_input, commit_from, commit_to, count_label, is_over_limit, markdown_length,
-            phase_pick_label, pick_phase_slice, validate_from, validate_to, whole_fight_slice,
+            phase_choice, phase_pick_label, pick_phase_slice, validate_from, validate_to,
+            whole_fight_slice,
         },
     },
+    persistence::storage::FileFilter,
     prefs::share_options::{ShareAttribution, ShareOption, ShareOptions},
+    util::format_number,
 };
 
 use crate::{
-    app::state::AppState,
+    app::{dialogs, state::AppState},
     ui::{
-        buttons::ButtonKind,
-        checkbox::Checkbox,
+        buttons::{ButtonKind, ButtonSize},
+        checkbox::{Checkbox, Radio},
         controls::{AppButton, ButtonLook},
         fields::{DraftEvent, FieldLook, TimecodeField},
-        focus::{focus_ring, offset_outline, FOCUS_RING_OUTER},
-        modal::{modal_title, Modal, TitleStyle},
+        focus::focus_ring,
+        modal::Modal,
+        panels::boss_abilities::select::{SelectChanged, SelectField, SelectLook},
         share_image::write_clipboard,
         shared::observe_state,
         text::letter_spaced_upper,
         theme::{self, rgb_hex},
+        toggle::Segmented,
     },
 };
 
-/// The checked radio / checkbox accent and the unchecked fill and border (dark theme).
-const RADIO_ACCENT: theme::Token = theme::RADIO_CHECKED;
-const RADIO_ACCENT_HOVER: theme::Token = theme::RADIO_CHECKED_HOVER;
-const RADIO_FILL: theme::Token = theme::RADIO_FILL;
-const RADIO_BORDER: theme::Token = theme::RADIO_BORDER;
-const RADIO_BORDER_HOVER: theme::Token = theme::RADIO_BORDER_HOVER;
+/// Width of the From / To fields in px.
+const RANGE_FIELD_WIDTH: f32 = 80.0;
+
+/// The save dialog's file filter.
+const MARKDOWN_FILTER: FileFilter = FileFilter {
+    name: "Markdown",
+    extensions: &["md"],
+};
+
+/// The Windows default title of a save dialog opened without one.
+const SAVE_DIALOG_TITLE: &str = "Save As";
+
+/// The name choices in display order, with their labels.
+const ALIAS_CHOICES: [(AliasDisplay, &str); 4] = [
+    (AliasDisplay::Official, "Official name"),
+    (AliasDisplay::Alias, "Alias"),
+    (AliasDisplay::AliasWithOfficial, "Alias (official name)"),
+    (AliasDisplay::OfficialWithAlias, "Official name (alias)"),
+];
+
+/// The phase select's entry for the whole fight and for a hand-typed range.
+const ALL_PHASES: &str = "All phases";
+const CUSTOM_RANGE: &str = "Custom range";
+
+/// Width of a view filter's caption.
+const FILTER_LABEL_W: f32 = 92.0;
+
+/// State of the Save button.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Saved {
+    Idle,
+    Ok,
+    Failed,
+}
 
 /// State of the Copy button.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,7 +137,7 @@ impl Toggle {
             Toggle::ShowDamageType => "Damage type",
             Toggle::ShowTargetPattern => "Target pattern",
             Toggle::ShowDamage => "Damage",
-            Toggle::ShowUncovered => "Show uncovered hits",
+            Toggle::ShowUncovered => "Mark uncovered hits",
             Toggle::IncludeHiddenSlots => "Include hidden slots",
         }
     }
@@ -156,12 +194,14 @@ pub struct ShareModal {
     slice_cell: Rc<Cell<ShareSlice>>,
     fight_duration_sec: f64,
     copied: Copied,
+    saved: Saved,
+    /// The phase the range shows (see `phase_choice`).
+    phase_select: Entity<SelectField>,
+    alias_select: Entity<SelectField>,
     from: Entity<TimecodeField>,
     to: Entity<TimecodeField>,
     preview: Entity<TextareaState>,
-    close_focus: FocusHandle,
     radios: Vec<FocusHandle>,
-    focused_once: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -169,12 +209,23 @@ impl ShareModal {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (_state, state_sub) = observe_state(cx);
         let timeline = AppState::get(cx).read(cx).timeline();
+        // The range starts as the phase the view is focused on, else the whole fight.
+        let focused = {
+            let app = AppState::get(cx).read(cx);
+            let id = app.view().phase_focus.clone();
+            timeline
+                .as_ref()
+                .and_then(|t| t.phases.iter().position(|p| Some(&p.id) == id.as_ref()))
+        };
         let slice = timeline.as_ref().map_or(
             ShareSlice {
                 from_sec: 0.0,
                 to_sec: 0.0,
             },
-            |t| whole_fight_slice(t),
+            |t| match focused {
+                Some(n) => pick_phase_slice(&t.phases, n, t.metadata.fight_duration_sec),
+                None => whole_fight_slice(t),
+            },
         );
         let fight_duration_sec = timeline
             .as_ref()
@@ -183,20 +234,47 @@ impl ShareModal {
 
         let from = cx.new(|cx| {
             let cell = slice_cell.clone();
-            TimecodeField::new_timecode(slice.from_sec, FieldLook::ShareRange, window, cx)
+            TimecodeField::new_timecode(slice.from_sec, FieldLook::Form, window, cx)
                 .validate(move |n| validate_from(*n, cell.get()))
+                .width(RANGE_FIELD_WIDTH)
                 .bubble_escape()
         });
         let to = cx.new(|cx| {
             let cell = slice_cell.clone();
-            TimecodeField::new_timecode(slice.to_sec, FieldLook::ShareRange, window, cx)
+            TimecodeField::new_timecode(slice.to_sec, FieldLook::Form, window, cx)
                 .validate(move |n| validate_to(*n, cell.get(), fight_duration_sec))
+                .width(RANGE_FIELD_WIDTH)
                 .bubble_escape()
         });
         let preview = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false));
+        let phase_select = cx.new(|cx| SelectField::new(&[ALL_PHASES], 0, SelectLook::AddRow, cx));
+        let alias_labels: Vec<&str> = ALIAS_CHOICES.iter().map(|(_, l)| *l).collect();
+        let alias_select = cx.new(|cx| SelectField::new(&alias_labels, 0, SelectLook::AddRow, cx));
 
         let subs = vec![
             state_sub,
+            cx.subscribe_in(
+                &phase_select,
+                window,
+                |this, _, ev: &SelectChanged, window, cx| {
+                    let slice = AppState::get(cx).read(cx).timeline().and_then(|t| {
+                        match ev.0 {
+                            0 => Some(whole_fight_slice(&t)),
+                            n if n <= t.phases.len() => {
+                                Some(pick_phase_slice(&t.phases, n - 1, this.fight_duration_sec))
+                            }
+                            // The custom entry is only a label.
+                            _ => None,
+                        }
+                    });
+                    if let Some(slice) = slice {
+                        this.set_slice(slice, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe(&alias_select, |_, _, ev: &SelectChanged, cx| {
+                set_option(cx, ShareOption::AliasDisplay(ALIAS_CHOICES[ev.0].0));
+            }),
             cx.subscribe_in(
                 &from,
                 window,
@@ -219,12 +297,13 @@ impl ShareModal {
             slice_cell,
             fight_duration_sec,
             copied: Copied::Idle,
+            saved: Saved::Idle,
+            phase_select,
+            alias_select,
             from,
             to,
             preview,
-            close_focus: cx.focus_handle(),
             radios: ATTRIBUTIONS.iter().map(|_| cx.focus_handle()).collect(),
-            focused_once: false,
             _subs: subs,
         }
     }
@@ -251,6 +330,7 @@ impl ShareModal {
             &app.view().lanes.hidden_slot_ids,
             self.slice,
             app.share_options(),
+            app.app_settings().lead_time_threshold_sec,
         );
         render_share_markdown(&input)
     }
@@ -260,6 +340,52 @@ impl ShareModal {
         self.copied = Copied::Ok;
         cx.notify();
         self.reset_copied_after(Duration::from_millis(1500), cx);
+    }
+
+    /// Saves the Markdown to a file chosen in the save dialog.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let markdown = self.markdown(cx);
+        let name = AppState::get(cx)
+            .read(cx)
+            .timeline()
+            .map(|t| sanitize_filename(&t.metadata.name))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "timeline".into());
+        let pick = dialogs::save_file(
+            window,
+            SAVE_DIALOG_TITLE,
+            &format!("{name}.md"),
+            &MARKDOWN_FILTER,
+        );
+        cx.spawn(async move |this, cx| {
+            // A cancelled dialog changes nothing.
+            let Some(path) = pick.await else { return };
+            let path: PathBuf = path;
+            let write = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(path, markdown) });
+            let saved = match write.await {
+                Ok(()) => Saved::Ok,
+                Err(e) => {
+                    eprintln!("Markdown save failed: {e}");
+                    Saved::Failed
+                }
+            };
+            this.update(cx, |this, cx| {
+                this.saved = saved;
+                cx.notify();
+            })
+            .ok();
+            cx.background_executor()
+                .timer(Duration::from_millis(2000))
+                .await;
+            this.update(cx, |this, cx| {
+                this.saved = Saved::Idle;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn reset_copied_after(&self, after: Duration, cx: &mut Context<Self>) {
@@ -350,13 +476,37 @@ fn option_group(
         .children(rows)
 }
 
-/// The text of an option row.
-fn option_text(text: &'static str) -> impl IntoElement {
+/// A view filter: its caption and its control side by side.
+fn filter_row(window: &Window, label: &str, control: impl IntoElement) -> AnyElement {
     div()
-        .text_size(theme::rem(0.85))
-        .text_color(rgb_hex(theme::TEXT_LABEL))
-        .line_height(theme::line_height(0.0, 0.85))
-        .child(text)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(theme::rem(0.5))
+        .child(
+            div()
+                .flex_none()
+                .w(px(FILTER_LABEL_W))
+                .child(caption(window, label)),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+/// A two-option segmented control: `(value, label)` for each of the two states of a flag;
+/// `set` stores the flag.
+fn flag_toggle(
+    id: &'static str,
+    options: [(bool, &'static str); 2],
+    value: bool,
+    set: impl Fn(bool, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    Segmented::new(
+        id,
+        options.map(|(_, label)| label),
+        options.iter().position(|(v, _)| *v == value).unwrap_or(0),
+    )
+    .on_select(move |i, _, cx| set(options[i].0, cx))
 }
 
 impl ShareModal {
@@ -385,73 +535,11 @@ impl ShareModal {
         )
     }
 
-    /// One radio of the Attribution group.
-    fn radio(
-        &self,
-        idx: usize,
-        selected: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let handle = self.radios[idx].clone();
-        let focus_ring = handle.is_focused(window) && window.last_input_was_keyboard();
-        let (ring, accent_hover) = (
-            if selected { RADIO_ACCENT } else { RADIO_BORDER },
-            if selected {
-                RADIO_ACCENT_HOVER
-            } else {
-                RADIO_BORDER_HOVER
-            },
-        );
-        let group = SharedString::from(format!("share-radio-{idx}"));
-        let circle = div()
-            .relative()
-            .flex_none()
-            .size(px(13.))
-            .rounded_full()
-            .border_1()
-            .border_color(rgb_hex(ring))
-            .bg(rgb_hex(RADIO_FILL))
-            .group_hover(group.clone(), move |s| {
-                s.border_color(rgb_hex(accent_hover))
-            })
-            .when(selected, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(2.))
-                        .left(px(2.))
-                        .size(px(7.))
-                        .rounded_full()
-                        .bg(rgb_hex(RADIO_ACCENT))
-                        .group_hover(group.clone(), |s| s.bg(rgb_hex(RADIO_ACCENT_HOVER))),
-                )
-            })
-            .when(focus_ring, |d| {
-                d.child(offset_outline(3.0, rgb_hex(FOCUS_RING_OUTER), 1.0, 6.5))
-            });
+    /// One radio of the Attribution group; the arrow keys move the choice.
+    fn radio(&self, idx: usize, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity();
         div()
-            .id(("share-attribution", idx))
-            .group(group)
-            .track_focus(&handle.tab_stop(selected))
-            .flex()
             .flex_none()
-            .items_center()
-            .gap(theme::rem(0.4))
-            .cursor_pointer()
-            // Margin around the circle: `3px 3px 0 5px`.
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(3.))
-                    .mr(px(3.))
-                    .ml(px(5.))
-                    .child(circle),
-            )
-            .child(option_text(ATTRIBUTIONS[idx].1))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.select_attribution(idx, window, cx);
-            }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let n = ATTRIBUTIONS.len();
                 let next = match ev.keystroke.key.as_str() {
@@ -462,14 +550,19 @@ impl ShareModal {
                 this.select_attribution(next, window, cx);
                 cx.stop_propagation();
             }))
+            .child(
+                Radio::new(("share-attribution", idx))
+                    .selected(selected)
+                    .label(ATTRIBUTIONS[idx].1, rgb_hex(theme::TEXT_LABEL), 0.85, 0.4)
+                    .focus_handle(self.radios[idx].clone())
+                    .on_select(move |window, cx| {
+                        this.update(cx, |this, cx| this.select_attribution(idx, window, cx));
+                    }),
+            )
             .into_any_element()
     }
 
-    fn range_block(
-        &self,
-        phases: Vec<(usize, String)>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn range_block(&self, _cx: &mut Context<Self>) -> impl IntoElement {
         let field = |label: &'static str, entity: &Entity<TimecodeField>| {
             div()
                 .flex()
@@ -483,37 +576,9 @@ impl ShareModal {
         };
         div()
             .flex()
-            .flex_col()
-            .gap(theme::rem(0.5))
-            .when(!phases.is_empty(), |d| {
-                d.child(div().flex().flex_wrap().gap(theme::rem(0.35)).children(
-                    phases.into_iter().map(|(n, label)| {
-                        AppButton::new(
-                            ("share-phase-pick", n),
-                            ButtonLook::Kind(ButtonKind::LinkButton),
-                        )
-                        .size_rem(0.8)
-                        .label(label)
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
-                                let slice = AppState::get(cx).read(cx).timeline().map(|t| {
-                                    pick_phase_slice(&t.phases, n, this.fight_duration_sec)
-                                });
-                                if let Some(slice) = slice {
-                                    this.set_slice(slice, window, cx);
-                                }
-                            },
-                        ))
-                    }),
-                ))
-            })
-            .child(
-                div()
-                    .flex()
-                    .gap(theme::rem(1.0))
-                    .child(field("From", &self.from))
-                    .child(field("To", &self.to)),
-            )
+            .gap(theme::rem(1.0))
+            .child(field("From", &self.from))
+            .child(field("To", &self.to))
     }
 
     fn preview(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -550,27 +615,20 @@ impl ShareModal {
 
 impl Render for ShareModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Focus the close button on open. The shell focuses the panel in a deferred
-        // callback of its first frame, so wait for the next frame to win.
-        if !self.focused_once {
-            self.focused_once = true;
-            let focus = self.close_focus.clone();
-            window.on_next_frame(move |window, cx| window.focus(&focus, cx));
-        }
-
         let options = AppState::get(cx).read(cx).share_options();
         let phases: Vec<(usize, String)> = AppState::get(cx)
             .read(cx)
             .timeline()
             .map(|t| {
-                t.phases
-                    .iter()
-                    .enumerate()
-                    .map(|(n, p)| (n, phase_pick_label(n, p)))
+                (0..t.phases.len())
+                    .map(|n| (n, phase_pick_label(n, &t.phases)))
                     .collect()
             })
             .unwrap_or_default();
 
+        let phase_index = AppState::get(cx).read(cx).timeline().map_or(0, |t| {
+            phase_choice(&t.phases, self.slice, self.fight_duration_sec)
+        });
         let markdown = self.markdown(cx);
         let length = markdown_length(&markdown);
         let over = is_over_limit(length);
@@ -579,20 +637,6 @@ impl Render for ShareModal {
             self.preview
                 .update(cx, |state, cx| state.set_value(text, window, cx));
         }
-
-        // Header.
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .child(modal_title(window, "Share to Discord", TitleStyle::Caps))
-            .child(
-                AppButton::new("share-close", ButtonLook::Kind(ButtonKind::CloseGlyph))
-                    .focus_handle(self.close_focus.clone())
-                    .label("\u{00d7}")
-                    .on_click(|_, _, cx| close(cx)),
-            );
 
         // Options column.
         let header_group = option_group(
@@ -606,7 +650,7 @@ impl Render for ShareModal {
             Toggle::FIELDS.map(|t| self.toggle_row(t, &options)),
         );
         let radios: Vec<AnyElement> = (0..ATTRIBUTIONS.len())
-            .map(|idx| self.radio(idx, options.attribution == ATTRIBUTIONS[idx].0, window, cx))
+            .map(|idx| self.radio(idx, options.attribution == ATTRIBUTIONS[idx].0, cx))
             .collect();
         let attribution_group = option_group(window, "Attribution", radios);
         let mut mit_rows: Vec<AnyElement> = Toggle::MIT_APPEARANCE
@@ -622,17 +666,96 @@ impl Render for ShareModal {
         ));
         let mit_group = option_group(window, "Mitigation appearance", mit_rows);
 
-        let options_column = div()
+        // Keep the selects on the document: the phase entries and the chosen names.
+        let phase_labels: Vec<String> = std::iter::once(ALL_PHASES.to_string())
+            .chain(phases.iter().map(|(_, label)| label.clone()))
+            .chain((phase_index == phases.len() + 1).then(|| CUSTOM_RANGE.to_string()))
+            .collect();
+        self.phase_select
+            .update(cx, |s, cx| s.set_options(&phase_labels, phase_index, cx));
+        let alias_index = ALIAS_CHOICES
+            .iter()
+            .position(|(m, _)| *m == options.alias_display)
+            .unwrap_or(0);
+        self.alias_select
+            .update(cx, |s, cx| s.set_selected(alias_index, cx));
+        let threshold = AppState::get(cx)
+            .read(cx)
+            .app_settings()
+            .lead_time_threshold_sec;
+        let view_group = div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(280.))
-            .gap(theme::rem(0.85))
-            .child(section(
+            .gap(theme::rem(0.5))
+            .when(phases.len() >= 2, |d| {
+                d.child(filter_row(window, "Phase", self.phase_select.clone()))
+            })
+            .child(filter_row(
                 window,
-                "Export range",
-                self.range_block(phases, cx),
+                "Mitigation",
+                flag_toggle(
+                    "share-mitigation",
+                    [(false, "All"), (true, "Group only")],
+                    options.group_mitigation_only,
+                    |v, cx| set_option(cx, ShareOption::GroupMitigationOnly(v)),
+                ),
             ))
+            .child(filter_row(
+                window,
+                "Tank busters",
+                flag_toggle(
+                    "share-busters",
+                    [(false, "Shown"), (true, "Hidden")],
+                    options.hide_tank_busters,
+                    |v, cx| set_option(cx, ShareOption::HideTankBusters(v)),
+                ),
+            ))
+            .child(filter_row(
+                window,
+                "Hits",
+                flag_toggle(
+                    "share-hits",
+                    [(false, "First"), (true, "All")],
+                    options.all_hits,
+                    |v, cx| set_option(cx, ShareOption::AllHits(v)),
+                ),
+            ))
+            .child(filter_row(window, "Names", self.alias_select.clone()))
+            .child(filter_row(
+                window,
+                "Lead time",
+                flag_toggle(
+                    "share-lead",
+                    [(true, "Shown"), (false, "Hidden")],
+                    options.show_lead_time,
+                    |v, cx| set_option(cx, ShareOption::ShowLeadTime(v)),
+                ),
+            ))
+            .when(options.show_lead_time, |d| {
+                d.child(
+                    div()
+                        .text_size(theme::rem(0.72))
+                        .line_height(theme::line_height(1.3, 0.72))
+                        .text_color(rgb_hex(theme::TEXT_MUTED))
+                        .child(format!(
+                            "Shown for casts made over {}s before their first hit (Preferences).",
+                            format_number(threshold)
+                        )),
+                )
+            });
+
+        let options_column = div()
+            .id("share-options")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(310.))
+            .min_h_0()
+            .pr(px(10.))
+            .gap(theme::rem(0.85))
+            .child(section(window, "View", view_group))
+            .child(section(window, "Range", self.range_block(cx)))
             .child(section(
                 window,
                 "Options",
@@ -644,7 +767,8 @@ impl Render for ShareModal {
                     .child(fields_group)
                     .child(attribution_group)
                     .child(mit_group),
-            ));
+            ))
+            .overflow_y_scrollbar();
 
         let preview_column = div()
             .flex()
@@ -704,17 +828,38 @@ impl Render for ShareModal {
                     .items_center()
                     .gap(theme::rem(0.5))
                     .child(
-                        AppButton::new("share-copy", ButtonLook::Kind(ButtonKind::SharePrimary))
-                            .label(copy_label)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        AppButton::new(
+                            "share-copy",
+                            ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)),
+                        )
+                        .label(copy_label)
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
                                 let markdown = this.markdown(cx);
                                 this.copy(markdown, cx);
-                            })),
+                            },
+                        )),
+                    )
+                    .child(
+                        AppButton::new(
+                            "share-save",
+                            ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
+                        )
+                        .label(match self.saved {
+                            Saved::Idle => "Save as .md",
+                            Saved::Ok => "Saved",
+                            Saved::Failed => "Save failed",
+                        })
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                this.save(window, cx);
+                            },
+                        )),
                     )
                     .child(
                         AppButton::new(
                             "share-close-link",
-                            ButtonLook::Kind(ButtonKind::LinkButton),
+                            ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
                         )
                         .label("Close")
                         .on_click(|_, _, cx| close(cx)),
@@ -722,9 +867,9 @@ impl Render for ShareModal {
             );
 
         Modal::new("share", 900.)
-            .max_height_fraction(0.88)
+            .max_height_fraction_clipped(0.88)
+            .title("Share to Discord")
             .on_close(|_, cx| close(cx))
-            .child(header)
             .child(body)
             .child(footer)
     }

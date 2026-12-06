@@ -136,6 +136,27 @@ pub fn compute_mit_availability(
     }
 }
 
+/// The first time at or after `from`, in one-second steps up to `end`, where a cast
+/// of `mit_type` on `slot_id` is legal, or `None` when the cooldown never frees up
+/// before `end`. `from` itself is returned when it is already available.
+pub fn earliest_available_time(
+    mit_type: &MitigationType,
+    slot_id: &str,
+    from: f64,
+    end: f64,
+    all_mits: &[MitigationInstance],
+    mit_states: &HashMap<String, MitInstanceState>,
+) -> Option<f64> {
+    let mut t = from;
+    while t <= end {
+        if compute_mit_availability(mit_type, slot_id, t, all_mits, mit_states).available {
+            return Some(t);
+        }
+        t += 1.0;
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParentPlacement {
     pub effect_time: f64,
@@ -227,6 +248,39 @@ pub fn choose_parent_placement(
     }
 }
 
+/// The cast time for a Simple pick: `default_offset_sec` before the clicked hit, so
+/// the effect is already up when the hit lands. The offset never exceeds the type's
+/// `active_duration_sec` (an instant utility gets no lead). The clicked time is kept
+/// when the earlier time lies before `timeline_start_sec`, when a boss hit falls in
+/// `[earlier, clicked)`, or when `available` rejects the earlier time.
+///
+/// For a parent mit the lead is applied to the clicked time first; [`plan_parent_pick`]
+/// then runs on the result as its clicked time.
+pub fn apply_default_lead(
+    clicked_sec: f64,
+    default_offset_sec: f64,
+    active_duration_sec: f64,
+    timeline_start_sec: f64,
+    boss_hit_times: &[f64],
+    available: impl Fn(f64) -> bool,
+) -> f64 {
+    let offset = default_offset_sec.min(active_duration_sec);
+    if offset <= 0.0 {
+        return clicked_sec;
+    }
+    let candidate = clicked_sec - offset;
+    let usable = candidate >= timeline_start_sec
+        && !boss_hit_times
+            .iter()
+            .any(|&t| t >= candidate && t < clicked_sec)
+        && available(candidate);
+    if usable {
+        candidate
+    } else {
+        clicked_sec
+    }
+}
+
 /// The child that spawns latest: the auto-spawned one with the most charges (first
 /// wins ties; a child with 0 charges never binds). Children that need a target and
 /// children the planner always adds by hand are not auto-spawned, so they never bind.
@@ -296,6 +350,56 @@ mod tests {
     use crate::domain::types::{Job, MitAffects};
 
     const SERAPH_ZONE: f64 = 22.0; // Summon Seraph active duration -> Consolation exec zone.
+
+    // ─── apply_default_lead ─────────────────────────────────────────────────
+
+    #[test]
+    fn default_lead_places_the_cast_before_the_hit() {
+        assert_eq!(
+            apply_default_lead(30.0, 2.0, 20.0, -15.0, &[30.0], |_| true),
+            28.0
+        );
+    }
+
+    #[test]
+    fn default_lead_is_capped_by_the_active_duration() {
+        assert_eq!(
+            apply_default_lead(30.0, 2.0, 1.0, -15.0, &[30.0], |_| true),
+            29.0
+        );
+        assert_eq!(
+            apply_default_lead(30.0, 2.0, 0.0, -15.0, &[30.0], |_| true),
+            30.0
+        );
+    }
+
+    #[test]
+    fn default_lead_is_skipped_when_a_hit_lies_between() {
+        assert_eq!(
+            apply_default_lead(30.0, 2.0, 20.0, -15.0, &[29.0, 30.0], |_| true),
+            30.0
+        );
+    }
+
+    #[test]
+    fn default_lead_stays_inside_the_timeline() {
+        assert_eq!(
+            apply_default_lead(-13.0, 2.0, 20.0, -15.0, &[-13.0], |_| true),
+            -15.0
+        );
+        assert_eq!(
+            apply_default_lead(-14.0, 2.0, 20.0, -15.0, &[-14.0], |_| true),
+            -14.0
+        );
+    }
+
+    #[test]
+    fn default_lead_is_skipped_when_the_earlier_time_is_unavailable() {
+        assert_eq!(
+            apply_default_lead(30.0, 2.0, 20.0, -15.0, &[30.0], |t| t != 28.0),
+            30.0
+        );
+    }
 
     // ─── parent_shift_seconds ───────────────────────────────────────────────
 
@@ -506,6 +610,25 @@ mod tests {
     fn availability_is_free_on_an_empty_lane() {
         let a = compute_mit_availability(lib("war.rampart"), "s0", 30.0, &[], &HashMap::new());
         assert_eq!(a, avail(true, 0));
+    }
+
+    #[test]
+    fn earliest_available_time_skips_past_the_cooldown() {
+        let mits = [inst("i1", "war.rampart", "s0", 10.0, Some(0))];
+        let ty = lib("war.rampart");
+        let none = HashMap::new();
+        assert_eq!(
+            earliest_available_time(ty, "s0", 5.0, 600.0, &[], &none),
+            Some(5.0)
+        );
+        assert_eq!(
+            earliest_available_time(ty, "s0", 11.0, 600.0, &mits, &none),
+            Some(100.0)
+        );
+        assert_eq!(
+            earliest_available_time(ty, "s0", 11.0, 60.0, &mits, &none),
+            None
+        );
     }
 
     #[test]

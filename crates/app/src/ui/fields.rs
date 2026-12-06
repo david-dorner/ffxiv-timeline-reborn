@@ -38,9 +38,13 @@ use super::{
 /// The visual style of a field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldLook {
-    /// Modal text inputs (add-phase, job defaults, image-export title):
-    /// `#1a1a1a` fill, `#444` border, 3px radius, `0.4rem 0.55rem`, 0.9rem text.
+    /// Regular form input (modals, wizard, forms): 28px high, `#1a1a1a` fill, `#444`
+    /// border, 3px radius, 0.85rem text. `Wizard` is an alias of it.
     Form,
+    /// Compact input (sidebars, inline rows, inspectors): 24px high, 0.8rem text,
+    /// otherwise like `Form`. `TypeField`, `InstanceTimecode` and `PhaseStart` are
+    /// aliases of it that only differ in width.
+    Compact,
     /// Roster slot HP input: dark translucent fill, 3.5rem wide, centred bold 0.7rem.
     Dense,
     /// Simple-grid time input: transparent until hover (`#444`) / focus (`#666`).
@@ -62,15 +66,9 @@ pub enum FieldLook {
     TypeName,
     /// Boss type fields: `#1a1a1a` fill, `#3a3a3a` border, 0.8rem, fills its row.
     TypeField,
-    /// New-ability form fields: `#1a1a1a` fill, `#444` border, 0.85rem, fills its row.
-    FormField,
     /// Boss instance timecode: `#141414` fill, `#3a3a3a` border, 0.8rem, 64px wide,
     /// `#e44` border when invalid.
     InstanceTimecode,
-    /// Share modal From / To: `#1a1a1a` fill, `#444` border, 3px
-    /// radius, `0.25rem 0.4rem`, 0.85rem text, 5rem wide, default focus ring. It has
-    /// no invalid style, so an out-of-range draft paints like any other.
-    ShareRange,
     /// Canvas boss lane Start / End: transparent until
     /// hover / focus (no focus ring; border and fill from `CanvasPalette`, set with
     /// [`DraftField::set_hover_colors`] and [`DraftField::set_text_color`]), 3.5rem wide,
@@ -126,6 +124,8 @@ struct Extras {
     line_px: Option<f32>,
     /// Text and border colours while read-only.
     readonly: Option<(Hsla, Hsla)>,
+    /// While blurred, a long value is cut with an ellipsis (the input itself clips hard).
+    ellipsis: bool,
 }
 
 impl FieldLook {
@@ -135,6 +135,7 @@ impl FieldLook {
             align_right: false,
             line_px: None,
             readonly: None,
+            ellipsis: false,
         };
         match self {
             FieldLook::Dense => Extras {
@@ -143,17 +144,18 @@ impl FieldLook {
             },
             FieldLook::PhaseStart => Extras {
                 fill: true,
-                align_right: true,
                 readonly: Some((
                     rgb_hex(theme::TEXT_ON_DISABLED),
                     rgb_hex(theme::FIELD_READONLY_BORDER),
                 )),
                 ..plain
             },
-            FieldLook::PhaseName
-            | FieldLook::TypeName
-            | FieldLook::TypeField
-            | FieldLook::FormField => Extras {
+            FieldLook::TypeName => Extras {
+                fill: true,
+                ellipsis: true,
+                ..plain
+            },
+            FieldLook::PhaseName | FieldLook::TypeField => Extras {
                 fill: true,
                 ..plain
             },
@@ -161,7 +163,41 @@ impl FieldLook {
         }
     }
 
+    /// The look whose paint this one shares.
+    fn canonical(self) -> FieldLook {
+        match self {
+            FieldLook::Wizard => FieldLook::Form,
+            FieldLook::TypeField | FieldLook::InstanceTimecode | FieldLook::PhaseStart => {
+                FieldLook::Compact
+            }
+            other => other,
+        }
+    }
+
+    /// Fixed height in px of the form and compact families.
+    fn height(self) -> Option<f32> {
+        match self.canonical() {
+            FieldLook::Form => Some(theme::CONTROL_HEIGHT_REGULAR),
+            FieldLook::Compact => Some(theme::CONTROL_HEIGHT_COMPACT),
+            _ => None,
+        }
+    }
+
     fn values(self) -> LookValues {
+        let mut v = self.canonical().base_values();
+        v.width = match self {
+            FieldLook::InstanceTimecode => Some(64.0),
+            _ => v.width,
+        };
+        // These fields never paint an invalid state.
+        if matches!(self, FieldLook::TypeField) {
+            v.invalid_border = v.border;
+            v.invalid_text = v.text;
+        }
+        v
+    }
+
+    fn base_values(self) -> LookValues {
         match self {
             FieldLook::Form => LookValues {
                 focus: FocusStyle::Ring,
@@ -175,9 +211,29 @@ impl FieldLook {
                 text_focus: rgb_hex(theme::TEXT),
                 invalid_border: rgb_hex(theme::DANGER_BORDER),
                 invalid_text: rgb_hex(theme::DANGER_TEXT),
-                pad_x: 0.55,
-                pad_y: 0.4,
-                font: 0.9,
+                pad_x: 0.5,
+                pad_y: 0.0,
+                font: 0.85,
+                width: None,
+                centered: false,
+                weight: None,
+                radius: theme::RADIUS_SM,
+            },
+            FieldLook::Compact => LookValues {
+                focus: FocusStyle::Ring,
+                bg: rgb_hex(theme::BG_FIELD),
+                bg_hover: rgb_hex(theme::BG_FIELD),
+                bg_focus: rgb_hex(theme::BG_FIELD),
+                border: rgb_hex(theme::BORDER_FIELD),
+                border_hover: rgb_hex(theme::BORDER_FIELD),
+                border_focus: rgb_hex(theme::BORDER_FIELD),
+                text: rgb_hex(theme::TEXT),
+                text_focus: rgb_hex(theme::TEXT),
+                invalid_border: rgb_hex(theme::DANGER_BORDER),
+                invalid_text: rgb_hex(theme::DANGER_TEXT),
+                pad_x: 0.4,
+                pad_y: 0.0,
+                font: 0.8,
                 width: None,
                 centered: false,
                 weight: None,
@@ -210,8 +266,8 @@ impl FieldLook {
             FieldLook::Ghost => LookValues {
                 focus: FocusStyle::Border,
                 bg: Hsla::transparent_black(),
-                bg_hover: Hsla::transparent_black(),
-                bg_focus: rgb_hex(theme::BG_BUTTON),
+                bg_hover: rgb_hex(theme::BG_FIELD),
+                bg_focus: rgb_hex(theme::BG_FIELD),
                 border: Hsla::transparent_black(),
                 border_hover: rgb_hex(theme::BORDER_FIELD),
                 border_focus: rgb_hex(theme::BORDER_EMPHASIS),
@@ -227,26 +283,6 @@ impl FieldLook {
                 centered: false,
                 weight: None,
                 radius: theme::RADIUS_SM,
-            },
-            FieldLook::Wizard => LookValues {
-                focus: FocusStyle::Ring,
-                bg: rgb_hex(theme::BG_FIELD),
-                bg_hover: rgb_hex(theme::BG_FIELD),
-                bg_focus: rgb_hex(theme::BG_FIELD),
-                border: rgb_hex(theme::BORDER_FIELD),
-                border_hover: rgb_hex(theme::BORDER_FIELD),
-                border_focus: rgb_hex(theme::BORDER_FIELD),
-                text: rgb_hex(theme::TEXT),
-                text_focus: rgb_hex(theme::TEXT),
-                invalid_border: rgb_hex(theme::DANGER_BORDER),
-                invalid_text: rgb_hex(theme::DANGER_TEXT),
-                pad_x: 0.6,
-                pad_y: 0.4,
-                font: 1.0,
-                width: None,
-                centered: false,
-                weight: None,
-                radius: theme::RADIUS_MD,
             },
             FieldLook::PhaseName => LookValues {
                 focus: FocusStyle::Ring,
@@ -268,34 +304,14 @@ impl FieldLook {
                 weight: None,
                 radius: theme::RADIUS_SM,
             },
-            FieldLook::PhaseStart => LookValues {
-                focus: FocusStyle::Ring,
-                bg: rgb_hex(theme::BG_FIELD),
-                bg_hover: rgb_hex(theme::BG_FIELD),
-                bg_focus: rgb_hex(theme::BG_FIELD),
-                border: rgb_hex(theme::BORDER_FIELD),
-                border_hover: rgb_hex(theme::BORDER_FIELD),
-                border_focus: rgb_hex(theme::BORDER_FIELD),
-                text: rgb_hex(theme::TEXT),
-                text_focus: rgb_hex(theme::TEXT),
-                invalid_border: rgb_hex(theme::DANGER_BORDER),
-                invalid_text: rgb_hex(theme::DANGER_TEXT),
-                pad_x: 0.3,
-                pad_y: 0.2,
-                font: 0.8,
-                width: None,
-                centered: false,
-                weight: None,
-                radius: theme::RADIUS_SM,
-            },
             FieldLook::TypeName => LookValues {
                 focus: FocusStyle::Border,
                 bg: Hsla::transparent_black(),
                 bg_hover: rgb_hex(theme::BG_FIELD),
                 bg_focus: rgb_hex(theme::BG_FIELD),
                 border: Hsla::transparent_black(),
-                border_hover: rgb_hex(theme::BORDER_STRONG),
-                border_focus: rgb_hex(theme::BORDER_STRONG),
+                border_hover: rgb_hex(theme::BORDER_FIELD),
+                border_focus: rgb_hex(theme::BORDER_EMPHASIS),
                 text: rgb_hex(theme::TEXT_TYPE_NAME),
                 text_focus: rgb_hex(theme::TEXT_TYPE_NAME),
                 invalid_border: rgb_hex(theme::DANGER_BORDER),
@@ -309,78 +325,14 @@ impl FieldLook {
                 radius: theme::RADIUS_SM,
             },
             // The panel's number inputs have no invalid style: no red paint.
-            FieldLook::TypeField => LookValues {
-                focus: FocusStyle::Ring,
-                bg: rgb_hex(theme::BG_FIELD),
-                bg_hover: rgb_hex(theme::BG_FIELD),
-                bg_focus: rgb_hex(theme::BG_FIELD),
-                border: rgb_hex(theme::BORDER_SUBTLE),
-                border_hover: rgb_hex(theme::BORDER_SUBTLE),
-                border_focus: rgb_hex(theme::BORDER_SUBTLE),
-                text: rgb_hex(theme::TEXT),
-                text_focus: rgb_hex(theme::TEXT),
-                invalid_border: rgb_hex(theme::BORDER_SUBTLE),
-                invalid_text: rgb_hex(theme::TEXT),
-                pad_x: 0.35,
-                pad_y: 0.25,
-                font: 0.8,
-                width: None,
-                centered: false,
-                weight: None,
-                radius: theme::RADIUS_SM,
-            },
-            FieldLook::FormField => LookValues {
-                focus: FocusStyle::Ring,
-                bg: rgb_hex(theme::BG_FIELD),
-                bg_hover: rgb_hex(theme::BG_FIELD),
-                bg_focus: rgb_hex(theme::BG_FIELD),
-                border: rgb_hex(theme::BORDER_FIELD),
-                border_hover: rgb_hex(theme::BORDER_FIELD),
-                border_focus: rgb_hex(theme::BORDER_FIELD),
-                text: rgb_hex(theme::TEXT),
-                text_focus: rgb_hex(theme::TEXT),
-                invalid_border: rgb_hex(theme::BORDER_FIELD),
-                invalid_text: rgb_hex(theme::TEXT),
-                pad_x: 0.4,
-                pad_y: 0.3,
-                font: 0.85,
-                width: None,
-                centered: false,
-                weight: None,
-                radius: theme::RADIUS_SM,
-            },
-            FieldLook::InstanceTimecode => LookValues {
-                focus: FocusStyle::Ring,
-                bg: rgb_hex(theme::BG_FIELD_DENSE),
-                bg_hover: rgb_hex(theme::BG_FIELD_DENSE),
-                bg_focus: rgb_hex(theme::BG_FIELD_DENSE),
-                border: rgb_hex(theme::BORDER_SUBTLE),
-                border_hover: rgb_hex(theme::BORDER_SUBTLE),
-                border_focus: rgb_hex(theme::BORDER_SUBTLE),
-                text: rgb_hex(theme::TEXT),
-                text_focus: rgb_hex(theme::TEXT),
-                invalid_border: rgb_hex(theme::DANGER_DENSE),
-                invalid_text: rgb_hex(theme::TEXT),
-                pad_x: 0.3,
-                pad_y: 0.2,
-                font: 0.8,
-                width: if self == FieldLook::InstanceTimecode {
-                    Some(64.0)
-                } else {
-                    None
-                },
-                centered: false,
-                weight: None,
-                radius: theme::RADIUS_SM,
-            },
             FieldLook::FightName => LookValues {
                 focus: FocusStyle::Border,
                 bg: Hsla::transparent_black(),
-                bg_hover: theme::overlay_a(0.04),
-                bg_focus: theme::overlay_a(0.04),
+                bg_hover: rgb_hex(theme::BG_FIELD),
+                bg_focus: rgb_hex(theme::BG_FIELD),
                 border: Hsla::transparent_black(),
                 border_hover: rgb_hex(theme::BORDER_FIELD),
-                border_focus: rgb_hex(theme::BORDER_FIELD),
+                border_focus: rgb_hex(theme::BORDER_EMPHASIS),
                 text: rgb_hex(theme::TEXT),
                 text_focus: rgb_hex(theme::TEXT),
                 invalid_border: rgb_hex(theme::DANGER_BORDER),
@@ -416,26 +368,7 @@ impl FieldLook {
                     radius: theme::RADIUS_SM,
                 }
             }
-            FieldLook::ShareRange => LookValues {
-                focus: FocusStyle::Ring,
-                bg: rgb_hex(theme::BG_FIELD),
-                bg_hover: rgb_hex(theme::BG_FIELD),
-                bg_focus: rgb_hex(theme::BG_FIELD),
-                border: rgb_hex(theme::BORDER_FIELD),
-                border_hover: rgb_hex(theme::BORDER_FIELD),
-                border_focus: rgb_hex(theme::BORDER_FIELD),
-                text: rgb_hex(theme::TEXT),
-                text_focus: rgb_hex(theme::TEXT),
-                invalid_border: rgb_hex(theme::BORDER_FIELD),
-                invalid_text: rgb_hex(theme::TEXT),
-                pad_x: 0.4,
-                pad_y: 0.25,
-                font: 0.85,
-                width: Some(80.0),
-                centered: false,
-                weight: None,
-                radius: theme::RADIUS_SM,
-            },
+            alias => alias.canonical().base_values(),
         }
     }
 }
@@ -545,8 +478,8 @@ impl<T: Clone + PartialEq + 'static> DraftField<T> {
         self
     }
 
-    /// Escape neither reverts nor blurs and reaches the parent untouched (the fight
-    /// name and wizard name inputs).
+    /// Escape neither reverts nor blurs and reaches the parent untouched (the wizard
+    /// name input).
     pub fn ignore_escape(mut self) -> Self {
         self.ignore_escape = true;
         self
@@ -736,6 +669,24 @@ impl<T: Clone + PartialEq + 'static> Render for DraftField<T> {
             .readonly(self.read_only)
             .p_0()
             .h_auto();
+        // Blurred, an ellipsised label gives the field its size and look while the input
+        // lies invisible on top of it, still taking the click that focuses it.
+        let label = (x.ellipsis && !focused).then(|| {
+            div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(text)
+                .text_size(theme::rem(v.font))
+                .line_height(theme::line_height(0.0, v.font))
+                .when_some(v.weight, |d, w| d.font_weight(gpui::FontWeight(w)))
+                .child(gpui::SharedString::from((self.display)(
+                    &self.value.clone(),
+                )))
+        });
+        let overlaid = label.is_some();
         let radius = v.radius;
         let bubble_escape = self.bubble_escape;
         div()
@@ -749,6 +700,7 @@ impl<T: Clone + PartialEq + 'static> Render for DraftField<T> {
             .bg(if ghost_focus { v.bg_focus } else { v.bg })
             .px(theme::rem(v.pad_x))
             .py(theme::rem(v.pad_y))
+            .when_some(self.look.height(), |d, h| d.h(px(h)))
             .when_some(self.width_override.or(v.width), |d, w| d.w(px(w)))
             .when(x.fill, |d| d.w_full())
             .when(!focused && !self.invalid && !self.read_only, |d| {
@@ -762,7 +714,23 @@ impl<T: Clone + PartialEq + 'static> Render for DraftField<T> {
                     }
                 }
             }))
-            .child(input)
+            // A press outside blurs the field, so the draft commits through the blur
+            // path before the pressed button's click reads the value (no Enter needed).
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                if this.input.focus_handle(cx).is_focused(window) {
+                    window.blur(cx);
+                }
+            }))
+            .children(label)
+            .child(if x.ellipsis {
+                div()
+                    .when(overlaid, |d| d.absolute().inset_0().opacity(0.))
+                    .when(!overlaid, |d| d.w_full().min_w_0())
+                    .child(input)
+                    .into_any_element()
+            } else {
+                input.into_any_element()
+            })
             .when(focused, |d| match v.focus {
                 FocusStyle::Ring => d.child(focus::focus_ring(radius)),
                 FocusStyle::Outline {
@@ -888,4 +856,33 @@ pub fn is_text_editing_in(stack: &[KeyContext]) -> bool {
                 // The boss panel's select field.
                 || c.contains("SelectField")
     })
+}
+
+/// Runs `action` after the focused text field has committed its draft. Blurring the
+/// field only schedules the commit (the focus change is processed while the next frame
+/// is drawn), so with a field focused the action waits for the frame after that one.
+/// Anything that reads the edited value (save, close, export) goes through here.
+pub fn run_after_commit(
+    window: &mut Window,
+    cx: &mut App,
+    action: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    if is_text_editing(window) {
+        window.blur(cx);
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| action(window, cx))
+        });
+    } else {
+        window.defer(cx, action);
+    }
+}
+
+/// The caption of a form control: sentence case, 0.78rem, above the control.
+pub fn field_label(text: impl Into<gpui::SharedString>) -> gpui::Div {
+    div()
+        .flex_none()
+        .text_size(theme::rem(0.78))
+        .line_height(theme::line_height(0.0, 0.78))
+        .text_color(rgb_hex(theme::TEXT_LABEL))
+        .child(text.into())
 }

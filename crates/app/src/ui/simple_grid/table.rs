@@ -11,8 +11,8 @@
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use gpui::{
-    div, prelude::*, px, AnyElement, AnyView, App, Context, Div, ElementId, Entity, FocusHandle,
-    FontWeight, Hsla, Render, SharedString, Window,
+    div, prelude::*, px, radians, svg, AnyElement, AnyView, App, Context, CursorStyle, Div,
+    ElementId, Entity, FocusHandle, FontWeight, Hsla, Render, SharedString, Transformation, Window,
 };
 
 use ffxiv_timeline_core::{
@@ -20,16 +20,19 @@ use ffxiv_timeline_core::{
     logic::{
         mit_bar::icon_key,
         simple_grid::{CellNode, ChipInfo, PLACEMENT_SLOT_TITLE, REMOVE_CHILD_TITLE},
+        simple_grid_columns::FixedColumn,
     },
+    util::format_number,
 };
 
 use super::model::{DisplayOptions, GridItem, GridModel, GridRow, SlotHead};
 use crate::ui::{
     anim,
+    canvas::palette::bar,
     fields::TimecodeField,
     focus,
     popover_fit::fit_popover_in,
-    shared::{capitalize, job_color, JobIcon, MitIcon, ValueCallback},
+    shared::{job_color, JobIcon, MitIcon, ValueCallback},
     text::{letter_spaced_upper, shaped_width},
     theme::{self, rem, rgb_hex},
 };
@@ -55,6 +58,12 @@ const PHASE_ROW_H: f32 = 25.59375;
 const EMPTY_ROW_H: f32 = 27.59375;
 /// Width of the Time field: 4.5rem.
 const TIME_INPUT_W: f32 = 72.0;
+/// Edge of the damage type icon in the Type column.
+const TYPE_ICON: f32 = 18.0;
+/// Width of the expand / collapse control before a multi-hit placement's name.
+const TOGGLE_W: f32 = 16.0;
+/// Width of the grab strip on a header cell's right edge.
+const GRAB_W: f32 = 6.0;
 /// Gap after the phase prefix: 0.25rem.
 const PREFIX_GAP: f32 = 4.0;
 /// Font sizes: body 0.8rem, header and phase rows 0.72rem.
@@ -95,7 +104,7 @@ fn head_text_width(window: &Window, text: &str) -> f32 {
 }
 
 /// Column widths (px, padding and rules included).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GridMetrics {
     pub time: f32,
     pub name: f32,
@@ -103,14 +112,17 @@ pub struct GridMetrics {
     pub name_text: f32,
     pub kind: f32,
     pub damage: f32,
-    /// One Slot column.
-    pub slot: f32,
+    /// Each Slot column, in roster order.
+    pub slots: Vec<f32>,
+    /// Width reserved before the ability name for the expand / collapse control.
+    pub name_lead: f32,
 }
 
 impl GridMetrics {
     /// Measures the column widths of `model`, see the module docs.
     pub fn measure(window: &Window, model: &GridModel, display: &DisplayOptions) -> Self {
-        let (mut time, mut name, mut kind, mut damage) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let (mut time, mut name, mut damage) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let mut toggles = false;
         for item in &model.items {
             let GridItem::Hit(row) = item else { continue };
             let prefix = if row.phase_prefix.is_empty() {
@@ -121,11 +133,14 @@ impl GridMetrics {
                     + TIME_INPUT_W
             };
             time = time.max(prefix);
-            let (name_text, kind_text, damage_text) = row_texts(row);
+            let (name_text, damage_text) = row_texts(row);
+            toggles |= row
+                .ability
+                .as_ref()
+                .is_some_and(|a| a.series_toggle.is_some());
             for word in name_text.split_whitespace() {
                 name = name.max(text_width(window, word, BODY_REM, FontWeight::NORMAL));
             }
-            kind = kind.max(text_width(window, &kind_text, BODY_REM, FontWeight::NORMAL));
             damage = damage.max(text_width(
                 window,
                 &damage_text,
@@ -133,21 +148,45 @@ impl GridMetrics {
                 FontWeight::NORMAL,
             ));
         }
-        let name_text = name.max(head_text_width(window, "Ability"));
+        let name_lead = if display.row_toggles && toggles {
+            TOGGLE_W
+        } else {
+            0.0
+        };
+        // A column the user hid has no width; a dragged one keeps the width it was given.
+        let width = |col: FixedColumn, auto: f32| display.columns.resolve(col, auto).unwrap_or(0.0);
+        let name_auto = name.max(head_text_width(window, "Ability")) + name_lead + 2.0 * PAD_X;
+        let name_total = width(FixedColumn::Ability, name_auto);
         Self {
-            time: time.max(head_text_width(window, "Time")) + 2.0 * PAD_X,
-            name: name_text + 2.0 * PAD_X,
-            name_text: name,
-            kind: kind.max(head_text_width(window, "Type")) + 2.0 * PAD_X,
-            damage: damage.max(head_text_width(window, "Damage")) + 2.0 * PAD_X,
-            slot: display.column_width + 2.0 * PAD_X + 1.0,
+            time: width(
+                FixedColumn::Time,
+                time.max(head_text_width(window, "Time")) + 2.0 * PAD_X,
+            ),
+            name: name_total,
+            name_text: (name_total - name_lead - 2.0 * PAD_X).max(1.0),
+            kind: width(
+                FixedColumn::Type,
+                TYPE_ICON.max(head_text_width(window, "Type")) + 2.0 * PAD_X,
+            ),
+            damage: width(
+                FixedColumn::Damage,
+                damage.max(head_text_width(window, "Damage")) + 2.0 * PAD_X,
+            ),
+            slots: model
+                .slots
+                .iter()
+                .map(|s| {
+                    display.columns.slot_width(&s.id, display.column_width) + 2.0 * PAD_X + 1.0
+                })
+                .collect(),
+            name_lead,
         }
     }
 
     /// The snapped columns: Time, Ability, Type, Damage, the Slots, then the filler.
-    fn cols(&self, slot_count: usize, table_w: f32) -> Cols {
+    fn cols(&self, table_w: f32) -> Cols {
         let mut real = vec![self.time, self.name, self.kind, self.damage];
-        real.extend(std::iter::repeat_n(self.slot, slot_count));
+        real.extend(self.slots.iter().copied());
         let used: f32 = real.iter().sum();
         real.push((table_w - used).max(FILLER_MIN));
         snap_edges(&real)
@@ -158,20 +197,22 @@ impl GridMetrics {
     }
 
     /// The table's narrowest width: the columns and the filler's minimum.
-    pub fn min_table_width(&self, slot_count: usize, filler: bool) -> f32 {
-        self.fixed() + self.slot * slot_count as f32 + if filler { FILLER_MIN } else { 0.0 }
+    pub fn min_table_width(&self, filler: bool) -> f32 {
+        self.fixed() + self.slots.iter().sum::<f32>() + if filler { FILLER_MIN } else { 0.0 }
     }
 }
 
-/// `(name, type, damage)` texts of a row.
-fn row_texts(row: &GridRow) -> (String, String, String) {
+/// `(name, damage)` texts of a row.
+fn row_texts(row: &GridRow) -> (String, String) {
     match &row.ability {
         Some(a) => (
-            a.name.clone(),
-            capitalize(a.damage_type),
+            match &a.series_note {
+                Some(note) => format!("{} {note}", a.name),
+                None => a.name.clone(),
+            },
             a.base_damage.clone(),
         ),
-        None => ("\u{2014}".into(), "\u{2014}".into(), "0".into()),
+        None => ("\u{2014}".into(), "0".into()),
     }
 }
 
@@ -188,8 +229,13 @@ pub struct Live {
     pub on_open_picker: ValueCallback<(String, usize)>,
     pub selected_mit: Option<String>,
     pub selected_boss: Option<String>,
-    /// One Time field per boss instance id.
+    /// The Time fields that exist: the one being edited (and one that rejected its value),
+    /// by boss instance id. Every other row draws its time as plain text.
     pub time_fields: HashMap<String, Entity<TimecodeField>>,
+    /// Starts editing the Time cell of a boss instance id.
+    pub on_edit_time: ValueCallback<(String, f64)>,
+    /// Opens or closes a multi-hit placement (its first hit's id).
+    pub on_toggle_series: ValueCallback<String>,
     /// The row flash: `(row id, strength)`.
     pub row_flash: Option<(String, f32)>,
     /// The flash of a Home chip: `(instance id, strength)`.
@@ -226,6 +272,166 @@ fn chip_icon_name(chip: &ChipInfo) -> &str {
         .find(|name| crate::assets::exists(&format!("mits/{}.png", icon_key(name))))
         .or(chip.icon_candidates.last())
         .map_or(chip.name.as_str(), String::as_str)
+}
+
+/// What a Home chip carries on its bottom-left corner: the lead time (`-10`).
+fn chip_lead_badge(chip: &ChipInfo, size: gpui::Pixels) -> Option<AnyElement> {
+    let edge: f32 = f32::from(size);
+    let lead = chip.lead_sec?;
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-1.0))
+                    .bottom(px(-1.0))
+                    .px(px(1.0))
+                    .rounded(px(2.0))
+                    .bg(rgb_hex(theme::BG_APP))
+                    .text_color(rgb_hex(theme::TEXT_STRONG))
+                    .text_size(px((edge * 0.4).clamp(8.0, 11.0)))
+                    .line_height(gpui::relative(1.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("-{}", format_number(lead.round()))),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Smallest icon size that still gets modifier badges: the toolbar's minimum, so every
+/// icon size shows them.
+const MODIFIER_BADGE_MIN_ICON: f32 = 16.0;
+/// Space between a chip's icon and the badges beside it.
+const BADGE_GAP: f32 = 2.0;
+/// Width of the ring around a modifier badge.
+const BADGE_RING: f32 = 1.5;
+/// How much larger than the ring's inside a modifier badge's icon is drawn (and cropped).
+const BADGE_ART_ZOOM: f32 = 1.25;
+
+/// Diameter of a modifier badge (Zoe, Recitation, ...) beside a chip's icon of `edge` px.
+fn modifier_badge_d(edge: f32) -> f32 {
+    (edge * 0.85).max(14.0)
+}
+
+/// Edge of the receiver's job icon beside a chip's icon of `edge` px.
+fn receiver_badge_d(edge: f32) -> f32 {
+    edge.max(16.0)
+}
+
+/// Whether a chip shows modifier badges.
+fn shows_modifiers(chip: &ChipInfo, edge: f32) -> bool {
+    chip.is_home && !chip.modifiers.is_empty() && edge >= MODIFIER_BADGE_MIN_ICON
+}
+
+/// Whether a chip shows its receiver (or the `?` of a missing one).
+fn shows_receiver(chip: &ChipInfo) -> bool {
+    chip.receiver.is_some() || (chip.is_home && chip.receiver_unset)
+}
+
+/// The width of a chip of icon size `edge`: its icon and the badges beside it.
+pub(super) fn chip_width(chip: &ChipInfo, edge: f32) -> f32 {
+    let mut width = edge;
+    if shows_modifiers(chip, edge) {
+        width += chip.modifiers.len() as f32 * (BADGE_GAP + modifier_badge_d(edge));
+    }
+    if shows_receiver(chip) {
+        width += BADGE_GAP + receiver_badge_d(edge);
+    }
+    width
+}
+
+/// The badges beside a Home chip's icon, in order: the modifier casts it used (Zoe,
+/// Recitation, Emergency Tactics) as ringed round badges at the top, then the receiver of
+/// a tank's cooldown (its job icon, or a dashed `?` while no target is picked) at the
+/// bottom. With `on_select`, clicking a modifier selects that cast.
+fn chip_side_badges(
+    chip: &ChipInfo,
+    size: gpui::Pixels,
+    key_id: &str,
+    on_select: Option<&ValueCallback<String>>,
+) -> Vec<AnyElement> {
+    let edge: f32 = f32::from(size);
+    let mut out = Vec::new();
+    if shows_modifiers(chip, edge) {
+        let d = modifier_badge_d(edge);
+        for m in &chip.modifiers {
+            let icon_name = m
+                .icon_candidates
+                .iter()
+                .find(|name| crate::assets::exists(&format!("mits/{}.png", icon_key(name))))
+                .or(m.icon_candidates.last())
+                .map_or(m.name.as_str(), String::as_str);
+            let el = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(d))
+                .overflow_hidden()
+                .rounded_full()
+                .border(px(BADGE_RING))
+                .border_color(rgb_hex(theme::TEXT_STRONG))
+                .bg(rgb_hex(theme::BG_APP))
+                // The art is cropped to its middle so it sits centred in the ring.
+                .child(crate::ui::icons::mit_icon(
+                    icon_name,
+                    px((d - 2.0 * BADGE_RING) * BADGE_ART_ZOOM),
+                ));
+            let Some(on_select) = on_select else {
+                out.push(el.into_any_element());
+                continue;
+            };
+            let (on_select, id, name) = (on_select.clone(), m.instance_id.clone(), m.name.clone());
+            out.push(
+                el.id(ElementId::from(SharedString::from(format!(
+                    "{key_id}-mod-{}",
+                    m.instance_id
+                ))))
+                .cursor_pointer()
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                })
+                .on_mouse_down(gpui::MouseButton::Left, stop_mouse_down)
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    on_select(id.clone(), w, cx);
+                })
+                .into_any_element(),
+            );
+        }
+    }
+    if shows_receiver(chip) {
+        let d = receiver_badge_d(edge);
+        let el = div()
+            .flex_none()
+            .self_end()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(d));
+        out.push(match &chip.receiver {
+            Some(receiver) => el
+                .child(crate::ui::icons::job_icon(receiver.job.as_str(), px(d)))
+                .into_any_element(),
+            None => el
+                .rounded_full()
+                .border_1()
+                .border_dashed()
+                .border_color(rgb_hex(bar::NEEDS_TARGET))
+                .bg(rgb_hex(theme::BG_APP))
+                .text_color(rgb_hex(bar::BADGE_UNSET_TEXT))
+                .text_size(px((d * 0.8).max(8.0)))
+                .line_height(gpui::relative(1.0))
+                .font_weight(FontWeight::BOLD)
+                .child("?")
+                .into_any_element(),
+        });
+    }
+    out
 }
 
 fn rule_v(dx: f32, color: Hsla) -> Div {
@@ -353,36 +559,86 @@ fn head_caption(window: &Window, text: &str) -> Div {
         ))
 }
 
-/// The header row: `Time | Ability | Type | Damage | <slots> | filler`.
+/// What a header edge drag resizes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResizeTarget {
+    Fixed(FixedColumn),
+    /// One Slot column, by roster slot id.
+    Slot(String),
+}
+
+/// Starts a column drag: the target, the pointer's window x and the column's width.
+pub type GrabFn = Rc<dyn Fn(ResizeTarget, f32, f32, &mut Window, &mut App)>;
+
+/// The grab strip on a header cell's right edge; `None` without a handler.
+fn grab_strip(
+    target: ResizeTarget,
+    width: f32,
+    on_grab: Option<&GrabFn>,
+) -> Option<gpui::Stateful<Div>> {
+    let on_grab = on_grab?.clone();
+    let id: SharedString = match &target {
+        ResizeTarget::Fixed(col) => format!("sg-grab-{}", col.label()).into(),
+        ResizeTarget::Slot(slot_id) => format!("sg-grab-slot-{slot_id}").into(),
+    };
+    Some(
+        div()
+            .id(ElementId::from(id))
+            .absolute()
+            .top_0()
+            .right_0()
+            .h_full()
+            .w(px(GRAB_W))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|s| s.bg(rgb_hex(theme::ACCENT).opacity(0.45)))
+            .on_mouse_down(gpui::MouseButton::Left, move |ev, window, cx| {
+                cx.stop_propagation();
+                on_grab(target.clone(), f32::from(ev.position.x), width, window, cx);
+            }),
+    )
+}
+
+/// The header row: `Time | Ability | Type | Damage | <slots> | filler`; hidden columns are
+/// left out. With `on_grab` the cells' right edges can be dragged.
 pub fn header_row(
     window: &Window,
     model: &GridModel,
     metrics: &GridMetrics,
     table_w: f32,
     filler: bool,
+    on_grab: Option<&GrabFn>,
 ) -> Div {
     let bottom = rgb_hex(theme::GRID_RULE);
-    let cols = metrics.cols(model.slots.len(), table_w);
-    let fixed = |text: &str, i: usize| {
-        cell_box(cols.w(i), HEAD_PAD_Y)
-            .pt(px(HEAD_PAD_Y + 0.5))
-            .pb(px(HEAD_PAD_Y - 0.5))
-            .h(px(HEADER_H))
-            .bg(rgb_hex(theme::BG_POPOVER))
-            .child(head_caption(window, text))
-            .child(rule_h(HEADER_RULE_Y, bottom))
+    let cols = metrics.cols(table_w);
+    let fixed = |col: FixedColumn, i: usize| {
+        (cols.w(i) > 0.0).then(|| {
+            cell_box(cols.w(i), HEAD_PAD_Y)
+                .pt(px(HEAD_PAD_Y + 0.5))
+                .pb(px(HEAD_PAD_Y - 0.5))
+                .h(px(HEADER_H))
+                .bg(rgb_hex(theme::BG_POPOVER))
+                .child(head_caption(window, col.label()))
+                .child(rule_h(HEADER_RULE_Y, bottom))
+                .children(grab_strip(ResizeTarget::Fixed(col), cols.w(i), on_grab))
+        })
     };
     let mut row = div()
         .flex()
         .flex_none()
         .w(px(table_w))
-        .child(fixed("Time", 0))
-        .child(fixed("Ability", 1))
-        .child(fixed("Type", 2))
-        .child(fixed("Damage", 3));
+        .children(fixed(FixedColumn::Time, 0))
+        .children(fixed(FixedColumn::Ability, 1))
+        .children(fixed(FixedColumn::Type, 2))
+        .children(fixed(FixedColumn::Damage, 3));
     for (i, slot) in model.slots.iter().enumerate() {
         let col = FIRST_SLOT + i;
-        row = row.child(slot_head(i, slot, cols.w(col), cols.dx(col), bottom));
+        row = row.child(
+            slot_head(i, slot, cols.w(col), cols.dx(col), bottom).children(grab_strip(
+                ResizeTarget::Slot(slot.id.clone()),
+                cols.w(col),
+                on_grab,
+            )),
+        );
     }
     if filler {
         let col = FIRST_SLOT + model.slots.len();
@@ -400,27 +656,19 @@ pub fn header_row(
     row
 }
 
-/// A Slot column head: role colour, job icon hanging left of the centred label.
+/// A Slot column head: role colour, the job icon and the label centred together as one group.
 fn slot_head(index: usize, slot: &SlotHead, width: f32, dx: f32, bottom: Hsla) -> Div {
-    let icon = div()
-        .absolute()
-        .right_full()
-        .top_0()
-        .bottom_0()
-        .flex()
-        .items_center()
-        .pr(rem(0.35))
-        .child(
-            JobIcon::new(("sg-head-icon", index), slot.job)
-                .size(px(20.0))
-                .title(slot.label.clone()),
-        );
+    let icon = JobIcon::new(("sg-head-icon", index), slot.job)
+        .size(px(20.0))
+        .title(slot.label.clone());
     let label = div()
-        .relative()
         .flex()
+        .flex_row()
+        .items_center()
+        .gap(rem(0.35))
         .min_w_0()
         .max_w_full()
-        .child(icon)
+        .child(div().flex_none().child(icon))
         .child(
             div()
                 .min_w_0()
@@ -616,19 +864,41 @@ impl Body<'_> {
         let chips = row
             .cells
             .iter()
-            .map(|nodes| self.chips_height(nodes.len()))
+            .enumerate()
+            .map(|(i, nodes)| self.chips_height(nodes, self.slot_content_w(i)))
             .fold(0.0_f32, f32::max);
         HIT_ROW_MIN_H.max(name).max(chips + pad)
     }
 
-    /// Height of `count` icons wrapping in a Slot cell (with a `0.2rem` gap).
-    fn chips_height(&self, count: usize) -> f32 {
-        if count == 0 {
+    /// The width the chips of Slot column `index` wrap in: its own (possibly dragged) width.
+    fn slot_content_w(&self, index: usize) -> f32 {
+        self.metrics
+            .slots
+            .get(index)
+            .map_or(self.display.column_width, |w| w - 2.0 * PAD_X - 1.0)
+    }
+
+    /// Height of `nodes` wrapping in `width` (with a `0.2rem` gap). Empty sub-columns
+    /// (`CellNode::Gap`) take no room: the icons always start at the left edge.
+    fn chips_height(&self, nodes: &[CellNode], width: f32) -> f32 {
+        if nodes.is_empty() {
             return 0.0;
         }
         let (icon, gap) = (self.display.icon_size, 0.2 * theme::REM);
-        let per_line = (((self.display.column_width + gap) / (icon + gap)).floor() as usize).max(1);
-        let lines = count.div_ceil(per_line) as f32;
+        let (mut lines, mut used) = (1.0_f32, 0.0_f32);
+        for node in nodes {
+            let w = match node {
+                CellNode::Chip(chip) => chip_width(chip, icon),
+                CellNode::Gap => continue,
+                CellNode::PlacementSlot { .. } => icon,
+            };
+            if used > 0.0 && used + gap + w > width + 0.01 {
+                lines += 1.0;
+                used = w;
+            } else {
+                used += if used > 0.0 { gap + w } else { w };
+            }
+        }
         lines * icon + (lines - 1.0) * gap
     }
 
@@ -676,14 +946,14 @@ impl Body<'_> {
     fn hit_row(&self, window: &mut Window, cx: &mut App, row: &GridRow, edge: RowEdge) -> Div {
         let live = self.live;
         let selected = live.is_some_and(|l| l.selected_boss.as_deref() == Some(&row.instance_id));
-        let alt = row.row_index % 2 == 1;
+        let alt = row.stripe % 2 == 1;
         let flash = live
             .and_then(|l| l.row_flash.as_ref())
             .filter(|(id, _)| *id == row.instance_id)
             .map(|(_, a)| *a);
         let group: SharedString = format!("sg-row-{}", row.instance_id).into();
-        let m = self.metrics;
-        let cols = m.cols(self.model.slots.len(), self.table_w);
+        let m = self.metrics.clone();
+        let cols = m.cols(self.table_w);
 
         // Fixed columns: zebra, hover, selected accent (selected beats hover, hover beats zebra).
         let fixed = |col: usize| {
@@ -702,10 +972,16 @@ impl Body<'_> {
         };
         let rule = |d: Div| d.child(rule_h(edge.dy, theme::grid_cell_rule()));
 
-        // Time.
+        // Time. A column dragged narrower than its content clips it.
         let mut time = fixed(0);
+        let mut time_inner = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px((cols.w(0) - 2.0 * PAD_X).max(0.0)))
+            .overflow_hidden();
         if !row.phase_prefix.is_empty() {
-            time = time.child(
+            time_inner = time_inner.child(
                 body_text(rgb_hex(theme::TEXT_MUTED))
                     .flex_none()
                     .mr(px(PREFIX_GAP))
@@ -713,9 +989,48 @@ impl Body<'_> {
                     .child(SharedString::from(row.phase_prefix.clone())),
             );
         }
-        time = match live.and_then(|l| l.time_fields.get(&row.instance_id)) {
-            Some(field) => time.child(field.clone()),
-            None => time.child(
+        time_inner = match live.and_then(|l| l.time_fields.get(&row.instance_id)) {
+            Some(field) => time_inner.child(field.clone()),
+            // The live grid draws the cell as the Ghost field looks at rest; a press swaps in
+            // the real input (one per edited cell instead of one per built row).
+            None if live.is_some() => {
+                let on_edit = live.map(|l| l.on_edit_time.clone());
+                let id = row.instance_id.clone();
+                let effect_time = row.effect_time;
+                time_inner.child(
+                    div()
+                        .id(SharedString::from(format!("time-cell-{id}")))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .w(px(TIME_INPUT_W))
+                        .px(rem(0.25))
+                        .py(rem(0.1))
+                        .rounded(px(theme::RADIUS_SM))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .cursor_text()
+                        .hover(|s| {
+                            s.border_color(rgb_hex(theme::BORDER_FIELD))
+                                .bg(rgb_hex(theme::BG_FIELD))
+                        })
+                        .text_color(rgb_hex(theme::TEXT_ICON))
+                        .text_size(rem(BODY_REM))
+                        .line_height(theme::line_height(0.0, BODY_REM))
+                        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                            if let Some(on_edit) = &on_edit {
+                                on_edit((id.clone(), effect_time), window, cx);
+                            }
+                            cx.stop_propagation();
+                        })
+                        .child(SharedString::from(
+                            ffxiv_timeline_core::logic::timeline_constants::seconds_to_timecode(
+                                row.effect_time,
+                            ),
+                        )),
+                )
+            }
+            None => time_inner.child(
                 body_text(rgb_hex(theme::TEXT_ICON))
                     .flex_none()
                     .w(px(TIME_INPUT_W))
@@ -727,6 +1042,7 @@ impl Body<'_> {
                     )),
             ),
         };
+        time = time.child(time_inner);
         if selected && flash.is_none() {
             // Selection accent: a 3px bar on the left edge; the flash replaces it while it runs.
             time = time.child(
@@ -742,7 +1058,7 @@ impl Body<'_> {
         let time = rule(time);
 
         // Ability.
-        let (name_text, kind_text, damage_text) = row_texts(row);
+        let (name_text, damage_text) = row_texts(row);
         let name_color = row
             .ability
             .as_ref()
@@ -751,6 +1067,7 @@ impl Body<'_> {
             .unwrap_or_else(|| rgb_hex(theme::GRID_NAME_TEXT));
         let name_box = div()
             .flex_none()
+            .overflow_hidden()
             .w(px(m.name_text + 1.0))
             .child(SharedString::from(name_text));
         let name_inner: AnyElement = match (live, &row.ability) {
@@ -794,20 +1111,36 @@ impl Body<'_> {
                             .bg(rgb_hex(theme::TANK_BUSTER)),
                     )
                 })
-                .child(body_text(name_color).child(name_inner)),
+                .child(
+                    body_text(name_color)
+                        .flex()
+                        .items_start()
+                        .children(self.series_toggle(row))
+                        .child(name_inner),
+                ),
         );
 
-        let kind_color = row
-            .ability
-            .as_ref()
-            .and_then(|a| a.type_color)
-            .map(theme::readable_text)
-            .unwrap_or_else(|| rgb_hex(theme::TEXT_CAPTION));
-        let kind = rule(fixed(2).child(body_text(kind_color).child(SharedString::from(kind_text))));
-        let damage =
-            rule(fixed(3).child(
-                body_text(rgb_hex(theme::TEXT_TOGGLE)).child(SharedString::from(damage_text)),
-            ));
+        let kind_el: AnyElement = match &row.ability {
+            Some(a) => crate::ui::icons::damage_type_icon(
+                ElementId::from(SharedString::from(format!("sg-type-{}", row.instance_id))),
+                a.damage_type,
+                px(TYPE_ICON),
+            )
+            .into_any_element(),
+            None => body_text(rgb_hex(theme::TEXT_CAPTION))
+                .child("\u{2014}")
+                .into_any_element(),
+        };
+        let kind = rule(fixed(2).child(kind_el));
+        let damage = rule(
+            fixed(3).child(
+                body_text(rgb_hex(theme::TEXT_TOGGLE))
+                    .w(px((cols.w(3) - 2.0 * PAD_X).max(0.0)))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(damage_text)),
+            ),
+        );
 
         let mut line = div()
             .group(group.clone())
@@ -816,10 +1149,10 @@ impl Body<'_> {
             .flex_none()
             .min_h(px(edge.h))
             .w(px(self.table_w))
-            .child(time)
+            .children((cols.w(0) > 0.0).then_some(time))
             .child(name)
-            .child(kind)
-            .child(damage);
+            .children((cols.w(2) > 0.0).then_some(kind))
+            .children((cols.w(3) > 0.0).then_some(damage));
         for (i, slot) in self.model.slots.iter().enumerate() {
             line = line
                 .child(self.slot_cell(window, cx, row, i, slot, &cols, edge, &group, alt, flash));
@@ -838,6 +1171,54 @@ impl Body<'_> {
             );
         }
         line.children(live.and_then(|l| (l.probe)(ProbeKind::Row, &row.instance_id)))
+    }
+
+    /// The expand / collapse control before a multi-hit placement's name (a blank of the
+    /// same width on the other rows, so the names line up); `None` when no row has one.
+    fn series_toggle(&self, row: &GridRow) -> Option<AnyElement> {
+        let lead = self.metrics.name_lead;
+        if lead <= 0.0 {
+            return None;
+        }
+        let slot = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(lead))
+            .h(px(line_normal_px(BODY_REM)));
+        let toggle = row.ability.as_ref().and_then(|a| a.series_toggle.as_ref());
+        let (Some(l), Some(t)) = (self.live, toggle) else {
+            return Some(slot.into_any_element());
+        };
+        let (on_toggle, first_id) = (l.on_toggle_series.clone(), t.first_id.clone());
+        let angle = if t.expanded {
+            0.0
+        } else {
+            -std::f32::consts::FRAC_PI_2
+        };
+        Some(
+            slot.id(ElementId::from(SharedString::from(format!(
+                "sg-series-{first_id}"
+            ))))
+            .cursor_pointer()
+            .tooltip(tooltip(if t.expanded {
+                "Show the first hit only"
+            } else {
+                "Show every hit"
+            }))
+            .on_mouse_down(gpui::MouseButton::Left, stop_mouse_down)
+            .on_click(move |_, w, cx| on_toggle(first_id.clone(), w, cx))
+            .child(
+                svg()
+                    .path(crate::ui::icons::IconName::Chevron.path())
+                    .size(px(12.0))
+                    .flex_none()
+                    .text_color(rgb_hex(theme::TEXT_ICON))
+                    .with_transformation(Transformation::rotate(radians(angle))),
+            )
+            .into_any_element(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -863,14 +1244,12 @@ impl Body<'_> {
         let nodes: Vec<AnyElement> = row.cells[index]
             .iter()
             .enumerate()
-            .map(|(n, node)| match node {
-                CellNode::Chip(chip) => self.chip(window, cx, chip, &slot.id, row.row_index),
-                CellNode::Gap => {
-                    let s = px(self.display.icon_size);
-                    div().flex_none().w(s).h(s).into_any_element()
-                }
+            .filter_map(|(n, node)| match node {
+                CellNode::Chip(chip) => Some(self.chip(window, cx, chip, &slot.id, row.row_index)),
+                // An empty sub-column takes no room: the icons start at the left edge.
+                CellNode::Gap => None,
                 CellNode::PlacementSlot { effect_time } => {
-                    self.placement_slot(window, cx, *effect_time, &slot.id, row.row_index, n)
+                    Some(self.placement_slot(window, cx, *effect_time, &slot.id, row.row_index, n))
                 }
             })
             .collect();
@@ -881,7 +1260,8 @@ impl Body<'_> {
             .flex_wrap()
             .items_center()
             .gap(rem(0.2))
-            .w(px(self.display.column_width))
+            .justify_start()
+            .w(px(self.slot_content_w(index)))
             .children(nodes);
 
         let col = FIRST_SLOT + index;
@@ -1004,12 +1384,25 @@ impl Body<'_> {
             .flex()
             .flex_none()
             .items_center()
-            .justify_center()
-            .w(size)
+            .gap(px(BADGE_GAP))
+            .w(px(chip_width(chip, self.display.icon_size)))
             .h(size)
             .rounded(px(theme::RADIUS_SM))
             .opacity(opacity)
-            .child(icon);
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .size(size)
+                    .child(icon)
+                    .children(chip.is_home.then(|| chip_lead_badge(chip, size)).flatten()),
+            )
+            .children(chip_side_badges(
+                chip,
+                size,
+                &key_id,
+                live.map(|l| &l.on_select_mit),
+            ));
         // The flash replaces the chip's own outline while it runs.
         match flash {
             Some(a) => {

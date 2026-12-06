@@ -33,9 +33,11 @@ use gpui::{
 };
 
 use ffxiv_timeline_core::logic::{
+    boss_lane::selected_hit_times,
     canvas::{min_px_per_sec_for_viewport, visible_slots, wheel_zoom},
-    view_state::ChipPosition,
+    view_state::{focused_phase_range, ChipPosition},
 };
+use ffxiv_timeline_core::state::timeline_store::SelectedKind;
 
 use crate::{
     app::state::AppState,
@@ -64,10 +66,16 @@ pub struct TimelineCanvas {
     toolbar: Entity<ZoomToolbar>,
     boss_lane: Entity<BossLane>,
     scroll: ScrollHandle,
+    /// The phase focus last rendered; a change scrolls back to the left edge.
+    focus_seen: Option<String>,
     /// Window bounds of the scroll box (viewport plus the reserved scrollbars), last paint.
     outer: Rc<Cell<Bounds<Pixels>>>,
     geometry: Rc<Cell<Geometry>>,
     scroll_anim: Rc<RefCell<Option<frame::ScrollAnim>>>,
+    /// Window bounds of the open placement picker; wheel events over it never zoom or scroll.
+    picker_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// See `CanvasFrame::pinned_top`.
+    pinned_top: Rc<Cell<f32>>,
     _state_sub: Subscription,
 }
 
@@ -79,9 +87,12 @@ impl TimelineCanvas {
             toolbar: cx.new(ZoomToolbar::new),
             boss_lane: cx.new(|cx| BossLane::new(window, cx)),
             scroll: ScrollHandle::new(),
+            focus_seen: None,
             outer: Rc::new(Cell::new(Bounds::default())),
             geometry: Rc::new(Cell::new(Geometry::default())),
             scroll_anim: Rc::new(RefCell::new(None)),
+            picker_bounds: Rc::new(Cell::new(None)),
+            pinned_top: Rc::new(Cell::new(0.0)),
             _state_sub: sub,
         }
     }
@@ -90,7 +101,13 @@ impl TimelineCanvas {
     /// Returns whether the event was consumed.
     fn on_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) -> bool {
         let outer = self.outer.get();
-        if !outer.contains(&ev.position) || self.state.read(cx).modal_layer_open() {
+        if !outer.contains(&ev.position)
+            || self
+                .picker_bounds
+                .get()
+                .is_some_and(|b| b.contains(&ev.position))
+            || self.state.read(cx).modal_layer_open()
+        {
             return false;
         }
         let geo = self.geometry.get();
@@ -143,10 +160,26 @@ impl Render for TimelineCanvas {
             return div().into_any_element();
         };
         let view = app.view().clone();
+        let selected_times = app
+            .selected_instance()
+            .filter(|s| s.kind == SelectedKind::Boss)
+            .map(|s| selected_hit_times(&timeline.boss_ability_instances, &s.id))
+            .unwrap_or_default();
         let chip_position = view.chip_layout.position;
         let separated = chip_position != ChipPosition::Interleaved;
         let palette = CanvasPalette::of(theme::is_light());
-        let metrics = view.zoom.metrics(Some(&timeline));
+        let focus_range = focused_phase_range(
+            &timeline.phases,
+            view.phase_focus.as_deref(),
+            timeline.metadata.fight_duration_sec,
+            timeline.metadata.pre_pull_duration_sec.unwrap_or(0.0),
+        );
+        let metrics = view.zoom.metrics_in(Some(&timeline), focus_range);
+        if self.focus_seen != view.phase_focus {
+            self.focus_seen = view.phase_focus.clone();
+            self.scroll
+                .set_offset(point(px(0.0), self.scroll.offset().y));
+        }
         let label_region = CanvasFrame::label_region_for(chip_position);
 
         // Scroll box geometry from the last paint: classic scrollbars take 15px each when
@@ -195,6 +228,7 @@ impl Render for TimelineCanvas {
             px_per_sec: metrics.px_per_sec,
             start_sec: metrics.start_sec,
             lane_duration_sec: metrics.lane_duration_sec,
+            fight_end_sec: timeline.metadata.fight_duration_sec,
             lane_width_px: metrics.lane_width_px,
             content_width,
             separated,
@@ -206,7 +240,10 @@ impl Render for TimelineCanvas {
             viewport_origin: outer.origin,
             scroll: self.scroll.clone(),
             boss_guides: view.boss_guides.visible,
+            selected_hit_times: Rc::new(selected_times),
             scroll_anim: self.scroll_anim.clone(),
+            picker_bounds: self.picker_bounds.clone(),
+            pinned_top: self.pinned_top.clone(),
         };
         cx.set_global(frame);
         self.geometry.set(Geometry {

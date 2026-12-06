@@ -178,7 +178,11 @@ fn a_saved_timeline_from_before_mind_reserializes_byte_for_byte() {
     let loaded = deserialize(&text, &JobHpDefaults::new()).expect("loads");
     assert!(loaded.roster.iter().any(|s| s.job == Job::WHM.into()));
     assert!(loaded.roster.iter().all(|s| s.mind.is_none()));
-    assert_eq!(serialize(&loaded), text);
+    // The fixture is a version-3 file; only its version changes on the way back.
+    assert_eq!(
+        serialize(&loaded),
+        text.replacen("\"schema_version\": 3,", "\"schema_version\": 5,", 1)
+    );
 }
 
 #[test]

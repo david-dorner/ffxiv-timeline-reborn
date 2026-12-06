@@ -20,7 +20,7 @@ use ffxiv_timeline_core::{
         anchor_right, committed_hp, committed_mind, committed_strength, format_hp, hover_glyph,
         hp_field_label, hp_in_range, mind_field_label, mind_in_range, mit_count_by_slot,
         move_label, move_target, refocus_dir, shows_strength, slot_name, strength_field_hint,
-        strength_in_range, trigger_label, visibility_text, visibility_title, MoveDir,
+        strength_in_range, trigger_label, visibility_title, MoveDir,
     },
 };
 
@@ -28,7 +28,7 @@ use crate::{
     app::state::{AppState, ModalKind},
     ui::{
         anim::hover_reveal_opacity,
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
         fields::{DraftEvent, FieldLook, NumberField},
         focus::offset_outline,
@@ -54,6 +54,8 @@ const CAPTION_PX: f32 = 28.0;
 
 /// Minimum width in px of the job icon button: the name truncates first, never the icon.
 const TRIGGER_MIN_PX: f32 = 28.0;
+/// Width reserved for the visibility button beside the trigger.
+const VISIBILITY_PX: f32 = 16.0;
 
 /// Minimum height in px of a tile: two field rows (a 12px line, 0.15rem padding and a
 /// border each, 2px apart) plus the tile's padding. Every tile has it, so the tiles of a
@@ -412,7 +414,7 @@ impl Render for RosterPanel {
             .child(
                 AppButton::new(
                     "roster-job-defaults",
-                    ButtonLook::Kind(ButtonKind::RosterHeaderLink),
+                    ButtonLook::Kind(ButtonKind::HeaderLink),
                 )
                 .child(
                     div()
@@ -483,7 +485,6 @@ impl Render for RosterPanel {
                 .track_focus(&trigger_focus.tab_stop(true))
                 .relative()
                 .flex()
-                .flex_1()
                 .min_w(px(TRIGGER_MIN_PX))
                 .items_center()
                 .justify_start()
@@ -688,20 +689,40 @@ impl Render for RosterPanel {
                 )
             });
 
-            let visibility = AppButton::new(
-                ("slot-visibility", i),
-                ButtonLook::Kind(ButtonKind::SlotVisibility),
-            )
-            .label(visibility_text(is_hidden))
-            .tooltip(visibility_title(is_hidden))
-            .on_click({
-                let (state, slot_id) = (state.clone(), slot_id.clone());
-                move |_, _, cx| {
-                    state.update(cx, |s, cx| {
-                        s.update_view(cx, |v| v.lanes.toggle_slot(&slot_id));
-                    });
-                }
-            });
+            // A bare icon: the tile has no room for a bordered button beside the name.
+            let visibility = div()
+                .id(("slot-visibility", i))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(VISIBILITY_PX))
+                .rounded(px(theme::RADIUS_SM))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::overlay_a(0.15)))
+                .tooltip({
+                    let label = SharedString::from(visibility_title(is_hidden));
+                    move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                })
+                .child(
+                    icon_inherit(
+                        if is_hidden {
+                            IconName::EyeOff
+                        } else {
+                            IconName::Eye
+                        },
+                        px(13.),
+                    )
+                    .text_color(rgb_hex(theme::TEXT_ON_ROLE)),
+                )
+                .on_click({
+                    let (state, slot_id) = (state.clone(), slot_id.clone());
+                    move |_, _, cx| {
+                        state.update(cx, |s, cx| {
+                            s.update_view(cx, |v| v.lanes.toggle_slot(&slot_id));
+                        });
+                    }
+                });
 
             // Reorder pill: revealed on slot hover or focus within the slot.
             let [left_focus, right_focus] = self.arrow_handles(&slot.id, cx);
@@ -709,54 +730,35 @@ impl Render for RosterPanel {
                 || self.pill_hover[i]
                 || self.slot_focus[i].contains_focused(window, cx);
             let pill_alpha = hover_reveal_opacity(("roster-reorder", i), shown, window, cx);
-            let arrow = |dir: MoveDir, handle: FocusHandle, window: &Window| {
+            let arrow = |dir: MoveDir, handle: FocusHandle| {
                 let disabled = move_target(i, dir, SLOTS).is_none();
-                let focused = handle.is_focused(window) && window.last_input_was_keyboard();
                 let slot_id = slot_id.clone();
-                div()
-                    .id((
-                        "roster-slot-move",
-                        i * 2 + usize::from(dir == MoveDir::Right),
-                    ))
-                    .track_focus(&handle.tab_stop(!disabled))
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(16.))
-                    .rounded(px(theme::RADIUS_SM))
-                    .text_color(rgb_hex(theme::TEXT_STRONG))
-                    .text_size(theme::rem(0.6))
-                    .line_height(gpui::relative(1.0))
-                    .tooltip({
-                        let label = SharedString::from(move_label(slot, dir));
-                        move |window, cx| Tooltip::new(label.clone()).build(window, cx)
-                    })
-                    .when(disabled, |d| d.opacity(0.35))
-                    .when(!disabled, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(theme::overlay_a(0.15)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.move_slot(i, &slot_id, dir, window, cx);
-                            }))
-                    })
-                    .child(dir.glyph())
-                    .when(focused, |d| {
-                        d.child(offset_outline(
-                            2.0,
-                            rgb_hex(theme::SELECTION),
-                            1.0,
-                            theme::RADIUS_SM,
-                        ))
-                    })
+                let label = SharedString::from(move_label(slot, dir));
+                div().when(disabled, |d| d.opacity(0.35)).child(
+                    AppButton::new(
+                        (
+                            "roster-slot-move",
+                            i * 2 + usize::from(dir == MoveDir::Right),
+                        ),
+                        ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Compact)),
+                    )
+                    .label(dir.glyph())
+                    .focus_handle(handle)
+                    .tooltip(label)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !disabled {
+                            this.move_slot(i, &slot_id, dir, window, cx);
+                        }
+                    })),
+                )
             };
             let pill = div()
                 .id(("roster-reorder-pill", i))
                 .absolute()
                 .bottom(px(-10.))
                 .left(gpui::relative(0.5))
-                .ml(px(-21.))
+                .ml(px(-24.))
                 .flex()
                 .gap(px(2.))
                 .px(px(3.))
@@ -772,8 +774,8 @@ impl Render for RosterPanel {
                     this.pill_hover[i] = *hovered;
                     cx.notify();
                 }))
-                .child(arrow(MoveDir::Left, left_focus, window))
-                .child(arrow(MoveDir::Right, right_focus, window));
+                .child(arrow(MoveDir::Left, left_focus))
+                .child(arrow(MoveDir::Right, right_focus));
             // The pill overhangs the strip: draw it in the top layer so the editor area below
             // does not cover it.
             let pill = deferred(pill).with_priority(5);
@@ -802,7 +804,17 @@ impl Render for RosterPanel {
                         .items_center()
                         .gap(theme::rem(0.25))
                         .min_w_0()
-                        .child(trigger)
+                        .child(
+                            // The visibility button sits next to the job name, in the
+                            // header line of the tile.
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w(px(TRIGGER_MIN_PX + VISIBILITY_PX))
+                                .child(div().flex().min_w(px(TRIGGER_MIN_PX)).child(trigger))
+                                .child(div().flex_none().child(visibility)),
+                        )
                         .child(
                             // A healer's Mind and a tank's Strength sit under the HP: side by
                             // side they do not fit the tile.
@@ -814,8 +826,7 @@ impl Render for RosterPanel {
                                 .child(hp)
                                 .children(mind)
                                 .children(strength),
-                        )
-                        .child(visibility),
+                        ),
                 )
                 .child(pill)
                 .when_some(

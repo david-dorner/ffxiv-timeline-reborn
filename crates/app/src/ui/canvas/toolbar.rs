@@ -2,37 +2,40 @@
 //! Clear Timeline button.
 //!
 //! The row is a wrapping flex container: each caption stays on one line together with its
-//! control, and a pair that no longer fits moves to the next row so every control stays
-//! reachable in a narrow main column. [`SpacedText`] is a measured element (wrap at word
+//! control, and a pair that no longer fits moves to the next row, left-aligned, so every
+//! control stays reachable in a narrow main column. [`SpacedText`] is a measured element (wrap at word
 //! boundaries, 0.06em letter spacing on every character).
 
-use std::{cell::Cell, rc::Rc};
-
 use gpui::{
-    canvas, div, point, prelude::*, px, size, App, AvailableSpace, Bounds, Context, DispatchPhase,
-    Element, ElementId, Entity, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, SharedString, Style, Subscription, TextAlign, TextRun, Window,
+    div, point, prelude::*, px, size, App, AvailableSpace, Bounds, Context, Element, ElementId,
+    Entity, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement, LayoutId, Pixels, Render, SharedString, Style, Subscription, TextAlign, TextRun,
+    Window,
 };
 
-use ffxiv_timeline_core::logic::{
-    canvas::{
-        clear_button_title, has_clearable_content, zoom_readout, BOSS_LINE_OPTIONS,
-        CHIP_POSITION_OPTIONS, ZOOM_IN_TITLE, ZOOM_OUT_TITLE, ZOOM_RESET_TITLE,
+use ffxiv_timeline_core::{
+    domain::phases::phase_labels,
+    logic::{
+        canvas::{
+            clear_button_title, has_clearable_content, zoom_readout, BOSS_LINE_OPTIONS,
+            CHIP_POSITION_OPTIONS, MITIGATION_FILTER_OPTIONS, PIN_BOSS_LANE_OPTIONS,
+            TANK_BUSTER_OPTIONS, ZOOM_IN_TITLE, ZOOM_OUT_TITLE, ZOOM_RESET_TITLE,
+        },
+        view_state::{ICON_SIZE_MAX, ICON_SIZE_MIN},
     },
-    view_state::{ICON_SIZE_MAX, ICON_SIZE_MIN},
 };
 
 use crate::{
     app::state::{AppState, ModalKind},
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
-        focus,
+        panels::boss_abilities::select::{SelectChanged, SelectField, SelectLook},
         shared::observe_state,
+        slider::{Slider, SliderChanged},
         text::shaped_width,
         theme::{self, rgb_hex},
-        toggle::ToolbarToggle,
+        toggle::Segmented,
     },
 };
 
@@ -244,194 +247,58 @@ impl Element for SpacedText {
     }
 }
 
-// ─── Row size slider ─────────────────────────────────────────────────────────
-
-type ToggleItem = (String, bool, fn(&mut crate::app::state::ViewSettings));
-
-const SLIDER_WIDTH: f32 = 120.0;
-const SLIDER_HEIGHT: f32 = 24.0;
-const THUMB: f32 = 16.0;
-const TRACK_HEIGHT: f32 = 8.0;
-
-/// A range slider (16 to 50, step 1): drag or click the track,
-/// arrow keys step by 1, Home / End jump to the ends. The value is the Mit icon size.
-pub struct RowSizeSlider {
-    state: Entity<AppState>,
-    focus: gpui::FocusHandle,
-    bounds: Rc<Cell<Bounds<Pixels>>>,
-    dragging: bool,
-    _sub: Subscription,
-}
-
-impl RowSizeSlider {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let (state, sub) = observe_state(cx);
-        Self {
-            state,
-            focus: cx.focus_handle(),
-            bounds: Rc::new(Cell::new(Bounds::default())),
-            dragging: false,
-            _sub: sub,
-        }
-    }
-
-    fn set_from_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        let b = self.bounds.get();
-        let travel = (f32::from(b.size.width) - THUMB).max(1.0);
-        let frac = ((f32::from(x - b.origin.x) - THUMB / 2.0) / travel).clamp(0.0, 1.0);
-        let value = f64::from(ICON_SIZE_MIN as f32 + frac * (ICON_SIZE_MAX - ICON_SIZE_MIN) as f32);
-        self.set(value, cx);
-    }
-
-    fn set(&mut self, value: f64, cx: &mut Context<Self>) {
-        self.state.update(cx, |s, cx| {
-            s.update_view(cx, |v| v.row_size.set_icon_size(value))
-        });
-    }
-}
-
-impl Render for RowSizeSlider {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let value = self.state.read(cx).view().row_size.icon_size;
-        let (min, max) = (ICON_SIZE_MIN, ICON_SIZE_MAX);
-        let frac = ((value - min) / (max - min)).clamp(0.0, 1.0) as f32;
-        let thumb_left = frac * (SLIDER_WIDTH - THUMB);
-        let focused = self.focus.is_focused(window) && window.last_input_was_keyboard();
-        let dragging = self.dragging;
-        let bounds = self.bounds.clone();
-        let view = cx.entity();
-        let tooltip = format!(
-            "Icon size: {}px ({}–{})",
-            value as i64, min as i64, max as i64
-        );
-        div()
-            .id("row-size-slider")
-            .track_focus(&self.focus.clone().tab_stop(true))
-            .relative()
-            .flex_none()
-            .w(px(SLIDER_WIDTH))
-            .h(px(SLIDER_HEIGHT))
-            .cursor_pointer()
-            .child(
-                canvas(
-                    {
-                        let bounds = bounds.clone();
-                        move |b, _, _| bounds.set(b)
-                    },
-                    move |_, _, window, _| {
-                        if !dragging {
-                            return;
-                        }
-                        window.on_mouse_event({
-                            let view = view.clone();
-                            move |ev: &MouseMoveEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Capture {
-                                    view.update(cx, |this, cx| this.set_from_x(ev.position.x, cx));
-                                }
-                            }
-                        });
-                        window.on_mouse_event({
-                            let view = view.clone();
-                            move |_: &MouseUpEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Capture {
-                                    view.update(cx, |this, cx| {
-                                        this.dragging = false;
-                                        cx.notify();
-                                    });
-                                }
-                            }
-                        });
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
-            // Track: a 1px outlined pill, unfilled part #3b3b3b.
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px((SLIDER_HEIGHT - TRACK_HEIGHT) / 2.0))
-                    .w_full()
-                    .h(px(TRACK_HEIGHT))
-                    .rounded(px(TRACK_HEIGHT / 2.0))
-                    .border_1()
-                    .border_color(rgb_hex(theme::SLIDER_TRACK_BORDER))
-                    .bg(rgb_hex(theme::SLIDER_TRACK)),
-            )
-            // Filled part up to the thumb centre.
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px((SLIDER_HEIGHT - TRACK_HEIGHT) / 2.0))
-                    .w(px(thumb_left + THUMB / 2.0))
-                    .h(px(TRACK_HEIGHT))
-                    .rounded_l(px(TRACK_HEIGHT / 2.0))
-                    .bg(rgb_hex(theme::SLIDER_ACCENT)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(thumb_left))
-                    .top(px((SLIDER_HEIGHT - THUMB) / 2.0))
-                    .size(px(THUMB))
-                    .rounded_full()
-                    .bg(rgb_hex(theme::SLIDER_ACCENT)),
-            )
-            .when(focused, |d| d.child(focus::focus_ring(4.0)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus.clone(), cx);
-                    this.dragging = true;
-                    this.set_from_x(ev.position.x, cx);
-                    cx.notify();
-                }),
-            )
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                let v = this.state.read(cx).view().row_size.icon_size;
-                let next = match ev.keystroke.key.as_str() {
-                    "left" | "down" => Some(v - 1.0),
-                    "right" | "up" => Some(v + 1.0),
-                    "pagedown" => Some(v - 10.0),
-                    "pageup" => Some(v + 10.0),
-                    "home" => Some(ICON_SIZE_MIN),
-                    "end" => Some(ICON_SIZE_MAX),
-                    _ => None,
-                };
-                if let Some(n) = next {
-                    this.set(n, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-            })
-    }
-}
-
 // ─── The toolbar ─────────────────────────────────────────────────────────────
 
 /// The canvas toolbar.
 pub struct ZoomToolbar {
     state: Entity<AppState>,
-    slider: Entity<RowSizeSlider>,
-    _sub: Subscription,
+    slider: Entity<Slider>,
+    /// The phase the canvas shows: entry 0 is every phase, entry `i` the `i`th phase.
+    phase_select: Entity<SelectField>,
+    _subs: Vec<Subscription>,
 }
 
 impl ZoomToolbar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (state, sub) = observe_state(cx);
+        let phase_select = cx.new(|cx| SelectField::new(&[ALL_PHASES], 0, SelectLook::AddRow, cx));
+        let slider = cx.new(|cx| {
+            Slider::new(
+                "row-size-slider",
+                "Icon size",
+                (ICON_SIZE_MIN, ICON_SIZE_MAX),
+                state.read(cx).view().row_size.icon_size,
+                cx,
+            )
+        });
+        let slide = cx.subscribe(&slider, |this, _, ev: &SliderChanged, cx| {
+            this.state.update(cx, |s, cx| {
+                s.update_view(cx, |v| v.row_size.set_icon_size(ev.0))
+            });
+        });
+        let pick = cx.subscribe(&phase_select, |this, _, ev: &SelectChanged, cx| {
+            let id = ev.0.checked_sub(1).and_then(|i| {
+                let app = this.state.read(cx);
+                Some(app.timeline()?.phases.get(i)?.id.clone())
+            });
+            this.state.update(cx, |s, cx| {
+                s.update_view(cx, |v| v.phase_focus = id);
+            });
+        });
         Self {
             state,
-            slider: cx.new(RowSizeSlider::new),
-            _sub: sub,
+            slider,
+            phase_select,
+            _subs: vec![sub, pick, slide],
         }
     }
 }
 
-fn title(text: &str) -> SpacedText {
+/// The phase select's entry for the whole fight.
+const ALL_PHASES: &str = "All phases";
+
+/// The caption of a toolbar control.
+pub fn caption(text: &str) -> SpacedText {
     SpacedText::new(
         text,
         0.06,
@@ -442,12 +309,58 @@ fn title(text: &str) -> SpacedText {
 }
 
 /// A control group: a flex row, gap .25rem.
-fn group() -> gpui::Div {
+pub fn group() -> gpui::Div {
     div()
         .flex()
         .flex_none()
         .items_center()
         .gap(theme::rem(0.25))
+}
+
+/// A caption and its control; the two stay together when the toolbar wraps.
+pub fn pair(text: &str, control: gpui::AnyElement) -> gpui::Div {
+    group()
+        .gap(theme::rem(0.4))
+        .child(caption(text))
+        .child(control)
+}
+
+/// A two-state view flag as a segmented control that shows both options and highlights the
+/// current one.
+pub fn flag_segmented(
+    state: &Entity<AppState>,
+    id: &'static str,
+    options: [(bool, &'static str); 2],
+    value: bool,
+    set: fn(&mut crate::app::state::ViewSettings, bool),
+) -> Segmented {
+    let state = state.clone();
+    let selected = options.iter().position(|(o, _)| *o == value).unwrap_or(0);
+    Segmented::new(id, options.map(|(_, label)| label), selected).on_select(move |i, _, cx| {
+        state.update(cx, |s, cx| {
+            s.update_view(cx, |view| set(view, options[i].0))
+        });
+    })
+}
+
+/// The toolbar container shared by the canvas and the Simple grid: a wrapping flex row whose
+/// clusters wrap left-aligned with one row gap, `.4rem .75rem` padding, `#1c1c1c` fill and a
+/// 1px `#333` bottom border.
+pub fn toolbar_row() -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .flex_none()
+        .items_center()
+        .content_start()
+        .w_full()
+        .gap_x(theme::rem(0.9))
+        .gap_y(theme::rem(0.4))
+        .px(theme::rem(0.75))
+        .py(theme::rem(0.4))
+        .bg(rgb_hex(theme::BG_POPOVER))
+        .border_b_1()
+        .border_color(rgb_hex(theme::BORDER))
 }
 
 impl Render for ZoomToolbar {
@@ -456,8 +369,26 @@ impl Render for ZoomToolbar {
         let app = self.state.read(cx);
         let view = app.view().clone();
         let has_content = has_clearable_content(app.timeline().as_deref());
+        // Phase entries read "P1: name" / "I1: name"; a stale focus id counts as All.
+        let phases = app.timeline().map(|t| t.phases.clone()).unwrap_or_default();
+        let phase_options: Vec<String> = std::iter::once(ALL_PHASES.to_string())
+            .chain(
+                phase_labels(&phases)
+                    .iter()
+                    .zip(&phases)
+                    .map(|(l, p)| format!("{}: {}", l.prefix(), p.name)),
+            )
+            .collect();
+        let focused = view
+            .phase_focus
+            .as_deref()
+            .and_then(|id| phases.iter().position(|p| p.id == id))
+            .map_or(0, |i| i + 1);
+        self.phase_select
+            .update(cx, |s, cx| s.set_options(&phase_options, focused, cx));
         let px_per_sec = view.zoom.px_per_sec;
         let icon_size = view.row_size.icon_size;
+        self.slider.update(cx, |s, cx| s.set_value(icon_size, cx));
 
         let click = |f: fn(&mut crate::app::state::ViewSettings)| {
             let state = self.state.clone();
@@ -468,10 +399,13 @@ impl Render for ZoomToolbar {
 
         let zoom_group = group()
             .child(
-                AppButton::new("zoom-out", ButtonLook::Kind(ButtonKind::ZoomButton))
-                    .label("\u{2212}")
-                    .tooltip(ZOOM_OUT_TITLE)
-                    .on_click(click(|v| v.zoom.zoom_out())),
+                AppButton::new(
+                    "zoom-out",
+                    ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Regular)),
+                )
+                .label("\u{2212}")
+                .tooltip(ZOOM_OUT_TITLE)
+                .on_click(click(|v| v.zoom.zoom_out())),
             )
             .child(
                 AppButton::new("zoom-readout", ButtonLook::Kind(ButtonKind::ZoomReadout))
@@ -480,17 +414,20 @@ impl Render for ZoomToolbar {
                     .on_click(click(|v| v.zoom.reset())),
             )
             .child(
-                AppButton::new("zoom-in", ButtonLook::Kind(ButtonKind::ZoomButton))
-                    .label("+")
-                    .tooltip(ZOOM_IN_TITLE)
-                    .on_click(click(|v| v.zoom.zoom_in())),
+                AppButton::new(
+                    "zoom-in",
+                    ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Regular)),
+                )
+                .label("+")
+                .tooltip(ZOOM_IN_TITLE)
+                .on_click(click(|v| v.zoom.zoom_in())),
             );
 
         // Icon size readout: 0.72rem #aaa, min-width 3rem, centred.
         let size_group = group().child(self.slider.clone()).child(
             div()
                 .flex_none()
-                .min_w(theme::rem(3.0))
+                .min_w(theme::rem(2.6))
                 .text_center()
                 .text_size(theme::fs_xs())
                 .line_height(theme::line_height(0.0, 0.72))
@@ -498,100 +435,84 @@ impl Render for ZoomToolbar {
                 .child(format!("{}px", icon_size as i64)),
         );
 
-        let toggles = |ids: &'static str, items: Vec<ToggleItem>| {
-            group().children(
-                items
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (label, selected, f))| {
-                        let state = self.state.clone();
-                        ToolbarToggle::new((ids, i), label)
-                            .selected(selected)
-                            .on_click(move |_, _, cx| {
-                                state.update(cx, |s, cx| s.update_view(cx, f));
-                            })
-                            .into_any_element()
-                    }),
+        let chip_group = {
+            use ffxiv_timeline_core::logic::view_state::ChipPosition as P;
+            let state = self.state.clone();
+            let selected = CHIP_POSITION_OPTIONS
+                .iter()
+                .position(|(value, _)| view.chip_layout.position == *value)
+                .unwrap_or(0);
+            Segmented::new(
+                "chips",
+                CHIP_POSITION_OPTIONS.iter().map(|(_, label)| *label),
+                selected,
             )
+            .on_select(move |i, _, cx| {
+                let position = CHIP_POSITION_OPTIONS[i].0;
+                state.update(cx, |s, cx| {
+                    s.update_view(cx, |v| match position {
+                        P::Top => v.chip_layout.set_position(P::Top),
+                        P::Interleaved => v.chip_layout.set_position(P::Interleaved),
+                        P::Bottom => v.chip_layout.set_position(P::Bottom),
+                    })
+                });
+            })
         };
-
-        let chip_group = toggles(
-            "chips",
-            CHIP_POSITION_OPTIONS
-                .iter()
-                .map(|(value, label)| {
-                    use ffxiv_timeline_core::logic::view_state::ChipPosition as P;
-                    let apply: fn(&mut crate::app::state::ViewSettings) = match value {
-                        P::Top => |v| v.chip_layout.set_position(P::Top),
-                        P::Interleaved => |v| v.chip_layout.set_position(P::Interleaved),
-                        P::Bottom => |v| v.chip_layout.set_position(P::Bottom),
-                    };
-                    (
-                        label.to_string(),
-                        view.chip_layout.position == *value,
-                        apply,
-                    )
-                })
-                .collect(),
-        );
-        let guide_group = toggles(
-            "guides",
-            BOSS_LINE_OPTIONS
-                .iter()
-                .map(|(value, label)| {
-                    let apply: fn(&mut crate::app::state::ViewSettings) = if *value {
-                        |v| v.boss_guides.set_visible(true)
-                    } else {
-                        |v| v.boss_guides.set_visible(false)
-                    };
-                    (label.to_string(), view.boss_guides.visible == *value, apply)
-                })
-                .collect(),
-        );
-
         let state = self.state.clone();
         let clear = AppButton::new(
             "clear-timeline",
-            ButtonLook::Kind(ButtonKind::ClearTimelineButton),
+            ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Compact)),
         )
-        .label("Clear Timeline")
+        .label("Clear timeline")
         .disabled(!has_content)
         .tooltip(clear_button_title(has_content))
         .on_click(move |_, _, cx| {
             state.update(cx, |s, cx| s.open_modal(ModalKind::ClearTimeline, cx));
         });
 
-        // A caption and its control stay together when the row wraps.
-        let pair = |caption: &str, control: gpui::AnyElement| {
-            group()
-                .gap(theme::rem(1.0))
-                .child(title(caption))
-                .child(control)
+        let flag = |id: &'static str,
+                    options: [(bool, &'static str); 2],
+                    value: bool,
+                    set: fn(&mut crate::app::state::ViewSettings, bool)| {
+            flag_segmented(&self.state, id, options, value, set).into_any_element()
         };
+        let pin_group = flag(
+            "pin-boss-lane",
+            PIN_BOSS_LANE_OPTIONS,
+            view.pin_boss_lane,
+            |v, on| v.pin_boss_lane = on,
+        );
+        let guide_group = flag(
+            "boss-lines",
+            BOSS_LINE_OPTIONS,
+            view.boss_guides.visible,
+            |v, on| v.boss_guides.set_visible(on),
+        );
+        let mitigation_group = flag(
+            "mitigation-filter",
+            MITIGATION_FILTER_OPTIONS,
+            view.group_mitigation_only,
+            |v, on| v.group_mitigation_only = on,
+        );
+        let buster_group = flag(
+            "tank-buster-filter",
+            TANK_BUSTER_OPTIONS,
+            view.hide_tank_busters,
+            |v, on| v.hide_tank_busters = on,
+        );
 
-        // The toolbar row: wrapping flex row, gap 1rem, padding .4rem .75rem, #1c1c1c, 1px #333 bottom border.
-        div()
-            .flex()
-            .flex_wrap()
-            .flex_none()
-            .items_center()
-            .w_full()
-            .gap_x(theme::rem(1.0))
-            .gap_y(theme::rem(0.4))
-            .px(theme::rem(0.75))
-            .py(theme::rem(0.4))
-            .bg(rgb_hex(theme::BG_POPOVER))
-            .border_b_1()
-            .border_color(rgb_hex(theme::BORDER))
-            .child(pair("Timeline Zoom:", zoom_group.into_any_element()))
-            .child(pair("Timeline Icon Size:", size_group.into_any_element()))
-            .child(pair(
-                "Timeline Damage Chips:",
-                chip_group.into_any_element(),
-            ))
-            .child(pair("Timeline Boss Lines:", guide_group.into_any_element()))
-            // Pushed to the right edge.
-            .child(div().flex_none().ml_auto().child(clear))
+        toolbar_row()
+            .child(pair("Zoom", zoom_group.into_any_element()))
+            .child(pair("Icons", size_group.into_any_element()))
+            .child(pair("Pin boss", pin_group))
+            .child(pair("Chips", chip_group.into_any_element()))
+            .child(pair("Boss lines", guide_group))
+            .when(phases.len() >= 2, |d| {
+                d.child(pair("Phase", self.phase_select.clone().into_any_element()))
+            })
+            .child(pair("Mitigation", mitigation_group))
+            .child(pair("Busters", buster_group))
+            .child(clear)
     }
 }
 

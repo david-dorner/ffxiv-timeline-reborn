@@ -7,13 +7,14 @@
 //! through [`model::GridModel`]; the drawing is [`table`]. No survival maths here.
 //!
 //! Entry: `cx.new(|cx| SimpleTimelineGrid::new(window, cx))` (the editor main area when the
-//! Simple view is selected). The Image Share renders the same table without the editing
+//! Simple view is selected). The image export renders the same table without the editing
 //! chrome through [`StaticGrid`].
 //!
 //! The header is an overlay pinned to the scroll viewport that follows the horizontal scroll
 //! offset, and the column widths are measured (see [`table::GridMetrics`]).
 
 pub mod add_row;
+mod export;
 mod layer;
 pub mod mit_picker;
 pub mod model;
@@ -30,42 +31,59 @@ use std::{
 };
 
 use gpui::{
-    canvas, div, point, prelude::*, px, AnyView, App, Bounds, Context, Entity, Focusable,
-    FontWeight, IntoElement, Pixels, Render, ScrollEvent, ScrollHandle, Subscription, Window,
+    canvas, div, point, prelude::*, px, AnyView, App, Bounds, Context, CursorStyle, DispatchPhase,
+    Entity, Focusable, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Render,
+    ScrollEvent, ScrollHandle, Subscription, Window,
 };
 
 use ffxiv_timeline_core::{
-    domain::types::TimelineFile,
+    domain::{
+        boss_ability_name::AliasDisplay,
+        hit_series::{find_hit, flat_hits},
+        phases::phase_labels,
+        types::TimelineFile,
+    },
     logic::{
+        canvas::{MITIGATION_FILTER_OPTIONS, TANK_BUSTER_OPTIONS},
+        mit_display::{non_group_mit_ids, tank_buster_type_ids},
         simple_grid::{
             commit_effect_time, effect_time_is_valid, reanchor_updates, remove_child_plan,
-            sort_rows, RemoveChildPlan, NO_TIMELINE_TEXT,
+            sort_rows_tank_buster_first, RemoveChildPlan, SeriesExpansion, HITS_OPTIONS,
+            NO_TIMELINE_TEXT,
         },
+        simple_grid_columns::{ColumnLayout, FixedColumn},
         view_state::{
             COLUMN_WIDTH_MAX, COLUMN_WIDTH_MIN, SIMPLE_ICON_SIZE_MAX, SIMPLE_ICON_SIZE_MIN,
         },
     },
     prefs::ability_colors::AbilityColorConfig,
-    state::timeline_store::{BossInstancePatch, GatedRestackUpdate},
+    state::timeline_store::{BossInstancePatch, GatedRestackUpdate, SeriesHitPatch},
 };
 
 use crate::{
     app::state::{AppState, ViewSettings},
     ui::{
         anim,
-        canvas::toolbar::SpacedText,
+        buttons::{ButtonKind, ButtonSize},
+        canvas::toolbar::{pair, toolbar_row},
+        controls::{AppButton, ButtonLook},
         fields::{DraftEvent, FieldLook, TimecodeField},
+        panels::boss_abilities::select::{SelectChanged, SelectField, SelectLook},
         scrollbar::classic_scrollbars,
         shared::observe_state,
+        slider::{Slider, SliderChanged},
         theme::{self, rem, rgb_hex},
-        toggle::ToolbarToggle,
+        toggle::{Segmented, ToolbarToggle},
     },
 };
 use add_row::SimpleGridAddRow;
+use export::ImageExportControls;
 use mit_picker::SimpleGridMitPicker;
-use model::{DisplayOptions, GridItem, GridModel};
-use table::{header_row, Body, GridMetrics, Live, ProbeFn, ProbeKind, RowEdge, HEADER_H};
-use toolbar::{readout, GridSlider};
+use model::{phase_position_of, DisplayOptions, GridItem, GridModel, RowFilter};
+use table::{
+    header_row, Body, GridMetrics, Live, ProbeFn, ProbeKind, ResizeTarget, RowEdge, HEADER_H, PAD_X,
+};
+use toolbar::readout;
 
 /// Width of the classic scrollbars.
 const SCROLLBAR: f32 = theme::SCROLLBAR_WIDTH;
@@ -81,9 +99,18 @@ struct GridCache {
     coverage: bool,
     selected_mit: Option<String>,
     colors: AbilityColorConfig,
+    alias_display: AliasDisplay,
+    /// The phase the grid is narrowed to (its id), as the view asks for it.
+    phase_focus: Option<String>,
+    group_mitigation_only: bool,
+    hide_tank_busters: bool,
+    all_hits: bool,
+    expansion: SeriesExpansion,
+    columns: ColumnLayout,
+    lead_threshold_sec: Option<f64>,
     column_width: f32,
     icon_size: f32,
-    model: GridModel,
+    model: Rc<GridModel>,
     metrics: GridMetrics,
     edges: Vec<RowEdge>,
     /// Top of every model item below the table's top edge (the header is above the first row).
@@ -91,12 +118,41 @@ struct GridCache {
 }
 
 impl GridCache {
+    #[allow(clippy::too_many_arguments)]
     fn fresh(
         &self,
         timeline: &Arc<TimelineFile>,
         view: &ViewSettings,
         selected_mit: Option<&str>,
         colors: &AbilityColorConfig,
+        alias_display: AliasDisplay,
+        lead_threshold_sec: Option<f64>,
+        display: &DisplayOptions,
+    ) -> bool {
+        self.model_fresh(
+            timeline,
+            view,
+            selected_mit,
+            colors,
+            alias_display,
+            lead_threshold_sec,
+            display,
+        ) && self.columns == view.simple_columns
+            && self.column_width == display.column_width
+            && self.icon_size == display.icon_size
+    }
+
+    /// Whether the model still matches the inputs. Column widths and the icon size only
+    /// change the metrics and edges, so a drag keeps the model.
+    #[allow(clippy::too_many_arguments)]
+    fn model_fresh(
+        &self,
+        timeline: &Arc<TimelineFile>,
+        view: &ViewSettings,
+        selected_mit: Option<&str>,
+        colors: &AbilityColorConfig,
+        alias_display: AliasDisplay,
+        lead_threshold_sec: Option<f64>,
         display: &DisplayOptions,
     ) -> bool {
         Arc::ptr_eq(&self.timeline, timeline)
@@ -104,8 +160,13 @@ impl GridCache {
             && self.coverage == display.show_coverage_markers
             && self.selected_mit.as_deref() == selected_mit
             && self.colors == *colors
-            && self.column_width == display.column_width
-            && self.icon_size == display.icon_size
+            && self.alias_display == alias_display
+            && self.phase_focus == view.phase_focus
+            && self.group_mitigation_only == view.group_mitigation_only
+            && self.hide_tank_busters == view.hide_tank_busters
+            && self.all_hits == view.simple_all_hits
+            && self.expansion == view.series_expansion
+            && self.lead_threshold_sec == lead_threshold_sec
     }
 
     /// The model item that holds `kind` / `id` (a boss row or the Home chip of a mit).
@@ -128,7 +189,21 @@ impl GridCache {
 /// A Time field and the subscription that commits it.
 struct TimeFieldEntry {
     field: Entity<TimecodeField>,
+    /// Set when the field rejected its value: it keeps its red paint after losing focus.
+    keep: bool,
+    /// Set once a render saw the field unfocused: its blur commit has been delivered by the
+    /// next one, which drops it.
+    blurred: bool,
     _sub: Subscription,
+}
+
+/// A header edge being dragged.
+#[derive(Clone)]
+struct ColDrag {
+    target: ResizeTarget,
+    /// The pointer's window x and the column's width when the drag began.
+    start_x: f32,
+    start_w: f32,
 }
 
 struct OpenPicker {
@@ -177,8 +252,11 @@ fn advance_scroll(anim: &SharedScrollAnim, scroll: &ScrollHandle) -> bool {
 pub struct SimpleTimelineGrid {
     state: Entity<AppState>,
     add_row: Entity<SimpleGridAddRow>,
-    column_slider: Entity<GridSlider>,
-    icon_slider: Entity<GridSlider>,
+    column_slider: Entity<Slider>,
+    icon_slider: Entity<Slider>,
+    export: Entity<ImageExportControls>,
+    /// The phase the grid shows: entry 0 is every phase, entry `i` the `i`th phase.
+    phase_select: Entity<SelectField>,
     scroll: ScrollHandle,
     /// Window bounds of the scroll box (viewport plus reserved scrollbars), last paint.
     outer: Rc<Cell<Bounds<Pixels>>>,
@@ -187,6 +265,7 @@ pub struct SimpleTimelineGrid {
     /// Fight End for the Time fields' validation.
     fight: Rc<Cell<f64>>,
     picker: Option<OpenPicker>,
+    col_drag: Option<ColDrag>,
     /// `boss_selection_serial` the row flash last ran for (`u64::MAX`: never).
     seen_boss_serial: u64,
     row_flash: Option<(String, Instant)>,
@@ -199,36 +278,60 @@ pub struct SimpleTimelineGrid {
     probe_built: Rc<Cell<bool>>,
     tips_hidden: Rc<Cell<bool>>,
     _state_sub: Subscription,
+    _phase_sub: Subscription,
+    _slider_subs: Vec<Subscription>,
 }
 
 impl SimpleTimelineGrid {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (state, sub) = observe_state(cx);
         let seen_mit_jump = state.read(cx).mit_jump().map_or(0, |j| j.generation);
+        let phase_select = cx.new(|cx| SelectField::new(&[ALL_PHASES], 0, SelectLook::AddRow, cx));
+        let phase_sub = cx.subscribe(&phase_select, |this, _, ev: &SelectChanged, cx| {
+            let id = ev.0.checked_sub(1).and_then(|i| {
+                let app = this.state.read(cx);
+                Some(app.timeline()?.phases.get(i)?.id.clone())
+            });
+            this.state.update(cx, |s, cx| {
+                s.update_view(cx, |v| v.phase_focus = id);
+            });
+        });
+        let column_slider = cx.new(|cx| {
+            Slider::new(
+                "sg-column-width",
+                "Column width",
+                (COLUMN_WIDTH_MIN, COLUMN_WIDTH_MAX),
+                state.read(cx).view().column_width.column_width,
+                cx,
+            )
+        });
+        let icon_slider = cx.new(|cx| {
+            Slider::new(
+                "sg-icon-size",
+                "Icon size",
+                (SIMPLE_ICON_SIZE_MIN, SIMPLE_ICON_SIZE_MAX),
+                state.read(cx).view().simple_icon_size.icon_size,
+                cx,
+            )
+        });
+        let slider_subs = vec![
+            cx.subscribe(&column_slider, |this, _, ev: &SliderChanged, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.update_view(cx, |v| v.column_width.set_column_width(ev.0))
+                });
+            }),
+            cx.subscribe(&icon_slider, |this, _, ev: &SliderChanged, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.update_view(cx, |v| v.simple_icon_size.set_icon_size(ev.0))
+                });
+            }),
+        ];
         Self {
             add_row: cx.new(|cx| SimpleGridAddRow::new(_window, cx)),
-            column_slider: cx.new(|cx| {
-                GridSlider::new(
-                    "sg-column-width",
-                    "Column width",
-                    COLUMN_WIDTH_MIN,
-                    COLUMN_WIDTH_MAX,
-                    |v| v.column_width.column_width,
-                    |v: &mut ViewSettings, x| v.column_width.set_column_width(x),
-                    cx,
-                )
-            }),
-            icon_slider: cx.new(|cx| {
-                GridSlider::new(
-                    "sg-icon-size",
-                    "Icon size",
-                    SIMPLE_ICON_SIZE_MIN,
-                    SIMPLE_ICON_SIZE_MAX,
-                    |v| v.simple_icon_size.icon_size,
-                    |v: &mut ViewSettings, x| v.simple_icon_size.set_icon_size(x),
-                    cx,
-                )
-            }),
+            column_slider,
+            icon_slider,
+            export: cx.new(|_| ImageExportControls::new()),
+            phase_select,
             state,
             scroll: ScrollHandle::new(),
             outer: Rc::new(Cell::new(Bounds::default())),
@@ -236,6 +339,7 @@ impl SimpleTimelineGrid {
             grid: None,
             fight: Rc::new(Cell::new(f64::INFINITY)),
             picker: None,
+            col_drag: None,
             seen_boss_serial: u64::MAX,
             row_flash: None,
             seen_mit_jump,
@@ -245,6 +349,8 @@ impl SimpleTimelineGrid {
             probe_built: Rc::new(Cell::new(false)),
             tips_hidden: Rc::new(Cell::new(false)),
             _state_sub: sub,
+            _phase_sub: phase_sub,
+            _slider_subs: slider_subs,
         }
     }
 
@@ -262,11 +368,12 @@ impl SimpleTimelineGrid {
         let Some(slot) = timeline.roster.iter().find(|s| s.id == slot_id).cloned() else {
             return;
         };
-        let order = sort_rows(&timeline.boss_ability_instances);
+        let hits = flat_hits(&timeline.boss_ability_instances);
+        let order = sort_rows_tank_buster_first(&hits, &timeline.boss_ability_types);
         let Some(&source) = order.get(row_index) else {
             return;
         };
-        let effect_time = timeline.boss_ability_instances[source].effect_time;
+        let effect_time = hits[source].effect_time;
         let this = cx.entity();
         let view = cx.new(|cx| {
             SimpleGridMitPicker::new(
@@ -290,6 +397,69 @@ impl SimpleTimelineGrid {
         cx.notify();
     }
 
+    /// Resizes the dragged column for a pointer at window x `x`.
+    fn drag_to(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.col_drag.clone() else {
+            return;
+        };
+        let width = drag.start_w + (x - drag.start_x);
+        self.state.update(cx, |s, cx| {
+            s.update_view(cx, |v| match drag.target {
+                ResizeTarget::Fixed(col) => v.simple_columns.set_width(col, width),
+                // A Slot column is its content width plus padding and the rule.
+                ResizeTarget::Slot(id) => v
+                    .simple_columns
+                    .set_slot_width(&id, width - 2.0 * PAD_X - 1.0),
+            });
+        });
+    }
+
+    /// While a header edge is dragged: a layer over the grid that keeps the resize cursor and
+    /// follows the pointer until the button is released.
+    fn drag_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        div()
+            .absolute()
+            .size_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.on_mouse_event({
+                            let view = view.clone();
+                            move |ev: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                view.update(cx, |this, cx| {
+                                    if ev.pressed_button == Some(MouseButton::Left) {
+                                        this.drag_to(f32::from(ev.position.x), cx);
+                                    } else {
+                                        this.col_drag = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        window.on_mouse_event({
+                            let view = view.clone();
+                            move |_: &MouseUpEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    view.update(cx, |this, cx| {
+                                        this.col_drag = None;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+    }
+
     /// Commits a Time cell: clamp, write, re-sort.
     fn commit_time(
         &mut self,
@@ -302,21 +472,48 @@ impl SimpleTimelineGrid {
         let fight = self.fight.get();
         let fight = fight.is_finite().then_some(fight);
         let clamped = commit_effect_time(value, fight);
-        let patch = BossInstancePatch {
-            effect_time: Some(clamped),
-            ..Default::default()
-        };
         let id = id.to_string();
+        // A later hit of a series keeps its placement and moves by its own offset.
+        let later_hit = self.state.read(cx).timeline().and_then(|t| {
+            let r = find_hit(&t.boss_ability_instances, &id)?;
+            (r.hit_index > 0).then_some(r.instance.effect_time)
+        });
+        // A later hit cannot land before its placement: the field reverts instead of
+        // silently moving it onto the first hit.
+        if later_hit.is_some_and(|start| clamped < start) {
+            if let Some(entry) = self.time_fields.get_mut(&id) {
+                entry.keep = true;
+            }
+            field.update(cx, |f, cx| f.reject(window, cx));
+            return;
+        }
+        if let Some(entry) = self.time_fields.get_mut(&id) {
+            entry.keep = false;
+        }
         self.state.update(cx, |s, cx| {
-            s.edit(cx, |store, _| {
-                store.update_boss_ability_instance(&id, patch)
+            s.edit(cx, |store, _| match later_hit {
+                Some(start) => store.update_series_hit(
+                    &id,
+                    SeriesHitPatch {
+                        offset_sec: Some(Some(clamped - start)),
+                        ..Default::default()
+                    },
+                ),
+                None => store.update_boss_ability_instance(
+                    &id,
+                    BossInstancePatch {
+                        effect_time: Some(clamped),
+                        ..Default::default()
+                    },
+                ),
             })
         });
         field.update(cx, |f, cx| f.set_value(clamped, window, cx));
     }
 
-    /// Creates or refreshes the Time field of every built row `(instance id, effect time)`, and
-    /// drops the fields of rows that are not built (unless one is being edited).
+    /// Drops the Time fields that are neither focused nor holding a rejected value, and those of
+    /// rows that are not built (unless one is being edited); refreshes the others.
+    /// `rows` is `(instance id, effect time)` of every built row.
     fn sync_time_fields(
         &mut self,
         rows: &[(&str, f64)],
@@ -325,47 +522,69 @@ impl SimpleTimelineGrid {
     ) {
         let built: HashSet<&str> = rows.iter().map(|(id, _)| *id).collect();
         self.time_fields.retain(|id, entry| {
-            built.contains(id.as_str())
-                || entry
-                    .field
-                    .read(cx)
-                    .input()
-                    .focus_handle(cx)
-                    .is_focused(window)
+            let focused = entry
+                .field
+                .read(cx)
+                .input()
+                .focus_handle(cx)
+                .is_focused(window);
+            let was_blurred = entry.blurred;
+            entry.blurred = !focused;
+            focused || !was_blurred || (entry.keep && built.contains(id.as_str()))
         });
         for &(id, effect_time) in rows {
-            match self.time_fields.get(id) {
-                Some(entry) => {
-                    entry.field.update(cx, |f, cx| {
-                        if *f.value() != effect_time {
-                            f.set_value(effect_time, window, cx);
-                        }
-                    });
-                }
-                None => {
-                    let fight = self.fight.clone();
-                    let field = cx.new(|cx| {
-                        TimecodeField::new_timecode(effect_time, FieldLook::Ghost, window, cx)
-                            .validate(move |n| {
-                                let f = fight.get();
-                                effect_time_is_valid(*n, f.is_finite().then_some(f))
-                            })
-                    });
-                    let owned = id.to_string();
-                    let sub = cx.subscribe_in(
-                        &field,
-                        window,
-                        move |this, field, ev: &DraftEvent<f64>, window, cx| {
-                            if let DraftEvent::Commit(n) = ev {
-                                this.commit_time(&owned, *n, field, window, cx);
-                            }
-                        },
-                    );
-                    self.time_fields
-                        .insert(id.to_string(), TimeFieldEntry { field, _sub: sub });
-                }
+            if let Some(entry) = self.time_fields.get(id) {
+                entry.field.update(cx, |f, cx| {
+                    if *f.value() != effect_time {
+                        f.set_value(effect_time, window, cx);
+                    }
+                });
             }
         }
+    }
+
+    /// Creates the Time field of `id` and focuses it (a press on the plain time text).
+    fn start_time_edit(
+        &mut self,
+        id: &str,
+        effect_time: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = match self.time_fields.remove(id) {
+            Some(entry) => entry,
+            None => {
+                let fight = self.fight.clone();
+                let field = cx.new(|cx| {
+                    TimecodeField::new_timecode(effect_time, FieldLook::Ghost, window, cx).validate(
+                        move |n| {
+                            let f = fight.get();
+                            effect_time_is_valid(*n, f.is_finite().then_some(f))
+                        },
+                    )
+                });
+                let owned = id.to_string();
+                let sub = cx.subscribe_in(
+                    &field,
+                    window,
+                    move |this, field, ev: &DraftEvent<f64>, window, cx| {
+                        if let DraftEvent::Commit(n) = ev {
+                            this.commit_time(&owned, *n, field, window, cx);
+                        }
+                    },
+                );
+                TimeFieldEntry {
+                    field,
+                    keep: false,
+                    blurred: false,
+                    _sub: sub,
+                }
+            }
+        };
+        let handle = entry.field.read(cx).input().focus_handle(cx);
+        self.time_fields.insert(id.to_string(), entry);
+        window.focus(&handle, cx);
+        cx.notify();
     }
 
     /// Jump effects: a selected boss ability scrolls its row to the centre and flashes it; a
@@ -477,16 +696,8 @@ fn start_centering(anim: &SharedScrollAnim, scroll: &ScrollHandle, target: Bound
     });
 }
 
-/// A toolbar caption: `0.75rem` semibold, tracking `0.06em`.
-fn title(text: &str) -> SpacedText {
-    SpacedText::new(
-        text,
-        0.06,
-        0.75,
-        FontWeight::SEMIBOLD,
-        rgb_hex(theme::TEXT_LABEL),
-    )
-}
+/// The phase select's entry for the whole fight.
+const ALL_PHASES: &str = "All phases";
 
 /// A group of toolbar controls.
 fn group() -> gpui::Div {
@@ -504,13 +715,18 @@ impl Render for SimpleTimelineGrid {
             .min_w_0()
             .w_full()
             .overflow_hidden();
-        let (timeline, view, selected, colors) = {
+        let (timeline, view, selected, colors, alias_display, lead_threshold_sec) = {
             let app = self.state.read(cx);
+            let settings = app.app_settings();
             (
                 app.timeline(),
                 app.view().clone(),
                 app.selected_instance().cloned(),
                 app.ability_colors().clone(),
+                settings.alias_display,
+                app.view()
+                    .show_lead_time
+                    .then_some(settings.lead_time_threshold_sec),
             )
         };
         let Some(timeline) = timeline else {
@@ -537,26 +753,77 @@ impl Render for SimpleTimelineGrid {
             column_width: view.column_width.column_width as f32,
             icon_size: view.simple_icon_size.icon_size as f32,
             show_coverage_markers: view.coverage_markers.show_coverage_markers,
+            columns: view.simple_columns.clone(),
+            row_toggles: true,
         };
         let grid = match self.grid.as_ref() {
-            Some(g) if g.fresh(&timeline, &view, selected_mit.as_deref(), &colors, &display) => {
+            Some(g)
+                if g.fresh(
+                    &timeline,
+                    &view,
+                    selected_mit.as_deref(),
+                    &colors,
+                    alias_display,
+                    lead_threshold_sec,
+                    &display,
+                ) =>
+            {
                 g.clone()
             }
             _ => {
-                let evaluation = self.state.read(cx).evaluation();
-                let model = GridModel::build(
-                    &timeline,
-                    &view.lanes.hidden_slot_ids,
-                    display.show_coverage_markers,
-                    selected_mit.as_deref(),
-                    &colors,
-                    Some(&evaluation),
-                );
+                let reusable = self.grid.as_ref().filter(|g| {
+                    g.model_fresh(
+                        &timeline,
+                        &view,
+                        selected_mit.as_deref(),
+                        &colors,
+                        alias_display,
+                        lead_threshold_sec,
+                        &display,
+                    )
+                });
+                let model = match reusable {
+                    Some(g) => g.model.clone(),
+                    None => {
+                        let evaluation = self.state.read(cx).evaluation();
+                        let hidden_type_ids = if view.hide_tank_busters {
+                            tank_buster_type_ids(&timeline.boss_ability_types)
+                        } else {
+                            HashSet::new()
+                        };
+                        let hidden_mit_ids = if view.group_mitigation_only {
+                            non_group_mit_ids(&timeline.roster, &timeline.mitigation_instances)
+                        } else {
+                            HashSet::new()
+                        };
+                        let model = Rc::new(GridModel::build_filtered(
+                            &timeline,
+                            &view.lanes.hidden_slot_ids,
+                            display.show_coverage_markers,
+                            selected_mit.as_deref(),
+                            &colors,
+                            alias_display,
+                            Some(&evaluation),
+                            lead_threshold_sec,
+                            Some(RowFilter {
+                                phase_position: phase_position_of(
+                                    &timeline.phases,
+                                    view.phase_focus.as_deref(),
+                                ),
+                                hidden_type_ids: &hidden_type_ids,
+                                hidden_mit_ids: &hidden_mit_ids,
+                                all_hits: view.simple_all_hits,
+                                expansion: &view.series_expansion,
+                            }),
+                        ));
+                        model
+                    }
+                };
                 let metrics = GridMetrics::measure(window, &model, &display);
                 let edges = Body {
                     model: &model,
-                    display,
-                    metrics,
+                    display: display.clone(),
+                    metrics: metrics.clone(),
                     table_w: 0.0,
                     filler: true,
                     live: None,
@@ -577,6 +844,14 @@ impl Render for SimpleTimelineGrid {
                     coverage: display.show_coverage_markers,
                     selected_mit: selected_mit.clone(),
                     colors: colors.clone(),
+                    alias_display,
+                    phase_focus: view.phase_focus.clone(),
+                    group_mitigation_only: view.group_mitigation_only,
+                    hide_tank_busters: view.hide_tank_busters,
+                    all_hits: view.simple_all_hits,
+                    expansion: view.series_expansion.clone(),
+                    columns: view.simple_columns.clone(),
+                    lead_threshold_sec,
                     column_width: display.column_width,
                     icon_size: display.icon_size,
                     model,
@@ -589,13 +864,13 @@ impl Render for SimpleTimelineGrid {
             }
         };
         let model = &grid.model;
-        let metrics = grid.metrics;
+        let metrics = grid.metrics.clone();
 
         // Scroll box geometry from the last paint (classic scrollbars take 15px each when the
         // content overflows).
         let outer = self.outer.get();
         let (avail_w, avail_h) = (f32::from(outer.size.width), f32::from(outer.size.height));
-        let min_w = metrics.min_table_width(model.slots.len(), true);
+        let min_w = metrics.min_table_width(true);
         let content_h =
             f32::from(self.scroll.max_offset().y) + f32::from(self.scroll.bounds().size.height);
         let mut need_v = content_h > avail_h + 0.5;
@@ -705,6 +980,17 @@ impl Render for SimpleTimelineGrid {
                     });
                 })
             },
+            on_toggle_series: {
+                let state = state.clone();
+                Rc::new(move |first_id: String, _, cx| {
+                    state.update(cx, |s, cx| {
+                        s.update_view(cx, |v| {
+                            let all_hits = v.simple_all_hits;
+                            v.series_expansion.toggle(&first_id, all_hits);
+                        });
+                    });
+                })
+            },
             on_open_picker: {
                 let this = this.clone();
                 Rc::new(move |(slot_id, row_index), window, cx| {
@@ -713,6 +999,12 @@ impl Render for SimpleTimelineGrid {
             },
             selected_mit,
             selected_boss,
+            on_edit_time: {
+                let this = this.clone();
+                Rc::new(move |(id, effect_time): (String, f64), window, cx| {
+                    this.update(cx, |t, cx| t.start_time_edit(&id, effect_time, window, cx));
+                })
+            },
             time_fields: self
                 .time_fields
                 .iter()
@@ -731,8 +1023,8 @@ impl Render for SimpleTimelineGrid {
 
         let body = Body {
             model,
-            display,
-            metrics,
+            display: display.clone(),
+            metrics: metrics.clone(),
             table_w,
             filler: true,
             live: Some(&live),
@@ -742,9 +1034,28 @@ impl Render for SimpleTimelineGrid {
             // The target is not on screen (hidden slot, deleted row): nothing to scroll to.
             *self.scroll_target.borrow_mut() = None;
         }
-        let header = header_row(window, model, &metrics, table_w, true);
+        let on_grab: table::GrabFn = {
+            let this = this.clone();
+            Rc::new(move |target, start_x, start_w, _, cx| {
+                this.update(cx, |t, cx| {
+                    t.col_drag = Some(ColDrag {
+                        target,
+                        start_x,
+                        start_w,
+                    });
+                    cx.notify();
+                });
+            })
+        };
+        let header = header_row(window, model, &metrics, table_w, true, Some(&on_grab));
 
-        let offset = self.scroll.offset();
+        // The header follows the grid's horizontal offset, clamped to the scrollable range: a
+        // wheel or tilt step can overshoot it until the next layout clamps the scroll box.
+        let header_x = self
+            .scroll
+            .offset()
+            .x
+            .clamp(-self.scroll.max_offset().x.max(px(0.0)), px(0.0));
         let content = div()
             .flex()
             .flex_col()
@@ -770,16 +1081,9 @@ impl Render for SimpleTimelineGrid {
             .w(px(viewport_w))
             .h(px(HEADER_H + 1.0))
             .overflow_hidden()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(offset.x.min(px(0.0)))
-                    .child(header),
-            );
+            .child(div().absolute().top_0().left(header_x).child(header));
 
         let outer_cell = self.outer.clone();
-        let this = cx.entity();
         let scroll_box = div()
             .relative()
             .flex_1()
@@ -807,6 +1111,7 @@ impl Render for SimpleTimelineGrid {
                 need_v,
                 need_h,
             ))
+            .when(self.col_drag.is_some(), |d| d.child(self.drag_layer(cx)))
             // The wheel also scrolls over the scrollbar tracks (outside the scroll viewport).
             .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
                 let rel = ev.position - this.outer.get().origin;
@@ -824,52 +1129,152 @@ impl Render for SimpleTimelineGrid {
             }));
 
         let shown = display.show_coverage_markers;
-        let toolbar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(rem(1.0))
-            .px(rem(0.75))
-            .py(rem(0.4))
-            .bg(rgb_hex(theme::BG_POPOVER))
-            .border_b_1()
-            .border_color(rgb_hex(theme::BORDER))
-            .child(self.add_row.clone())
-            .child(title("Column Width:"))
-            .child(
-                group()
-                    .child(self.column_slider.clone())
-                    .child(readout(format!("{}px", display.column_width as i64))),
+        // Phase entries read "P1: name" / "I1: name"; a stale focus id counts as All.
+        let phases = &timeline.phases;
+        let phase_options: Vec<String> = std::iter::once(ALL_PHASES.to_string())
+            .chain(
+                phase_labels(phases)
+                    .iter()
+                    .zip(phases)
+                    .map(|(l, p)| format!("{}: {}", l.prefix(), p.name)),
             )
-            .child(title("Timeline Icon Size:"))
-            .child(
-                group()
-                    .child(self.icon_slider.clone())
-                    .child(readout(format!("{}px", display.icon_size as i64))),
-            )
-            .child(title("Coverage Markers:"))
-            .child(
-                group().child(
-                    ToolbarToggle::new("sg-coverage", if shown { "Shown" } else { "Hidden" })
-                        .selected(shown)
-                        .on_click({
+            .collect();
+        let focused = phase_position_of(phases, view.phase_focus.as_deref()).unwrap_or(0);
+        self.phase_select
+            .update(cx, |s, cx| s.set_options(&phase_options, focused, cx));
+        self.column_slider
+            .update(cx, |s, cx| s.set_value(f64::from(display.column_width), cx));
+        self.icon_slider
+            .update(cx, |s, cx| s.set_value(f64::from(display.icon_size), cx));
+        let flag_toggle = |id: &'static str,
+                           options: [(bool, &'static str); 2],
+                           value: bool,
+                           set: fn(&mut ViewSettings, bool)| {
+            crate::ui::canvas::toolbar::flag_segmented(&self.state, id, options, value, set)
+        };
+        let coverage_toggle =
+            Segmented::new("sg-coverage", ["Shown", "Hidden"], usize::from(!shown)).on_select({
+                let state = self.state.clone();
+                move |i, _, cx| {
+                    if (i == 0) != shown {
+                        state.update(cx, |s, cx| {
+                            s.update_view(cx, |v| v.coverage_markers.toggle_coverage_markers());
+                        });
+                    }
+                }
+            });
+        let toolbar =
+            toolbar_row()
+                .child(self.add_row.clone())
+                .child(pair(
+                    "Coverage",
+                    group().child(coverage_toggle).into_any_element(),
+                ))
+                .child(pair(
+                    "Columns",
+                    group()
+                        .child(self.column_slider.clone())
+                        .child(readout(format!("{}px", display.column_width as i64)))
+                        .into_any_element(),
+                ))
+                .child(pair(
+                    "Icons",
+                    group()
+                        .child(self.icon_slider.clone())
+                        .child(readout(format!("{}px", display.icon_size as i64)))
+                        .into_any_element(),
+                ))
+                .child(pair(
+                    "Lead time",
+                    flag_toggle(
+                        "sg-lead-time",
+                        [(true, "Shown"), (false, "Hidden")],
+                        view.show_lead_time,
+                        |v, on| v.show_lead_time = on,
+                    )
+                    .into_any_element(),
+                ))
+                .child(pair(
+                    "Hits",
+                    flag_toggle(
+                        "sg-all-hits",
+                        HITS_OPTIONS,
+                        view.simple_all_hits,
+                        |v, on| {
+                            v.simple_all_hits = on;
+                            v.series_expansion.clear();
+                        },
+                    )
+                    .into_any_element(),
+                ))
+                .child(pair(
+                    "Show",
+                    group()
+                        .children(FixedColumn::ALL.into_iter().filter(|c| c.can_hide()).map(
+                            |col| {
+                                let state = self.state.clone();
+                                ToolbarToggle::new(("sg-col-visible", col as usize), col.label())
+                                    .selected(!view.simple_columns.is_hidden(col))
+                                    .tooltip(format!("Show or hide the {} column", col.label()))
+                                    .on_click(move |_, _, cx| {
+                                        state.update(cx, |s, cx| {
+                                            s.update_view(cx, |v| {
+                                                let hidden = v.simple_columns.is_hidden(col);
+                                                v.simple_columns.set_hidden(col, !hidden);
+                                            });
+                                        });
+                                    })
+                            },
+                        ))
+                        .when(!view.simple_columns.is_default(), |d| {
                             let state = self.state.clone();
-                            move |_, _, cx| {
-                                state.update(cx, |s, cx| {
-                                    s.update_view(cx, |v| {
-                                        v.coverage_markers.toggle_coverage_markers()
+                            d.child(
+                                AppButton::new(
+                                    "sg-columns-reset",
+                                    ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Compact)),
+                                )
+                                .label("Reset")
+                                .on_click(move |_, _, cx| {
+                                    state.update(cx, |s, cx| {
+                                        s.update_view(cx, |v| {
+                                            v.simple_columns = ColumnLayout::default();
+                                        });
                                     });
-                                });
-                            }
-                        }),
-                ),
-            );
+                                }),
+                            )
+                        })
+                        .into_any_element(),
+                ))
+                .when(phases.len() >= 2, |d| {
+                    d.child(pair("Phase", self.phase_select.clone().into_any_element()))
+                })
+                .child(pair(
+                    "Mitigation",
+                    flag_toggle(
+                        "sg-mitigation-filter",
+                        MITIGATION_FILTER_OPTIONS,
+                        view.group_mitigation_only,
+                        |v, on| v.group_mitigation_only = on,
+                    )
+                    .into_any_element(),
+                ))
+                .child(pair(
+                    "Busters",
+                    flag_toggle(
+                        "sg-tank-buster-filter",
+                        TANK_BUSTER_OPTIONS,
+                        view.hide_tank_busters,
+                        |v, on| v.hide_tank_busters = on,
+                    )
+                    .into_any_element(),
+                ))
+                .child(pair("Image", self.export.clone().into_any_element()));
 
         root.child(toolbar).child(scroll_box).into_any_element()
     }
 }
 
-// ─── The Image Share's render ────────────────────────────────────────────────
+// ─── The image export's render ────────────────────────────────────────────────
 
 /// The grid body without any editing chrome, at its natural size: no toolbar, add overlays,
 /// placement slots, filler column or inputs. Build the [`GridModel`] with `selected_mit_id:
@@ -899,11 +1304,11 @@ pub fn render_static_grid(
     cx: &mut App,
 ) -> impl IntoElement {
     let metrics = GridMetrics::measure(window, model, display);
-    let table_w = metrics.min_table_width(model.slots.len(), false);
+    let table_w = metrics.min_table_width(false);
     let body = Body {
         model,
-        display: *display,
-        metrics,
+        display: display.clone(),
+        metrics: metrics.clone(),
         table_w,
         filler: false,
         live: None,
@@ -927,6 +1332,6 @@ pub fn render_static_grid(
                 .absolute()
                 .top_0()
                 .left_0()
-                .child(header_row(window, model, &metrics, table_w, false)),
+                .child(header_row(window, model, &metrics, table_w, false, None)),
         )
 }

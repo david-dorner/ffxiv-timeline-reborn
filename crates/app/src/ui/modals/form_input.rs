@@ -25,19 +25,19 @@ pub struct InputLook {
     pub font: f32,
 }
 
-/// The Add Phase modal's inputs: padding `0.4rem 0.55rem`, font 0.9rem.
-pub const ADD_PHASE_INPUT: InputLook = InputLook {
-    pad_x: 0.55,
-    pad_y: 0.4,
-    font: 0.9,
-};
-
-/// The Job Defaults modal's inputs: padding `0.3rem 0.45rem`, font 0.85rem.
-pub const JOB_DEFAULTS_INPUT: InputLook = InputLook {
-    pad_x: 0.45,
-    pad_y: 0.3,
+/// The regular form input: 28px high, `0 0.5rem` padding, 0.85rem text (the same box as
+/// `FieldLook::Form`).
+pub const FORM_INPUT: InputLook = InputLook {
+    pad_x: 0.5,
+    pad_y: 0.0,
     font: 0.85,
 };
+
+/// The Add Phase modal's inputs.
+pub const ADD_PHASE_INPUT: InputLook = FORM_INPUT;
+
+/// The Job Defaults modal's inputs.
+pub const JOB_DEFAULTS_INPUT: InputLook = FORM_INPUT;
 
 /// The framed input. The returned element is a block that stretches in its flex parent;
 /// callers add width rules and key handlers (Escape is not handled here).
@@ -70,9 +70,7 @@ pub fn plain_input(
         .bg(rgb_hex(theme::BG_FIELD))
         .px(theme::rem(look.pad_x))
         .py(theme::rem(look.pad_y))
-        .h(px(2.0
-            + 2.0 * f32::from(theme::rem(look.pad_y))
-            + f32::from(theme::line_normal(look.font * theme::REM))))
+        .h(px(theme::CONTROL_HEIGHT_REGULAR))
         .child(
             Input::new(state)
                 .appearance(false)

@@ -25,7 +25,7 @@ use ffxiv_timeline_core::logic::{
 use crate::{
     app::{state::AppState, update_install},
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
         modal::{form_actions, Modal},
         shared::observe_state,
@@ -170,25 +170,28 @@ impl Render for UpdateNoticeModal {
                         .child(error.unwrap_or_default()),
                 )
             })
-            .child(form_actions(
-                0.75,
-                [
-                    AppButton::new("update-later", ButtonLook::Kind(ButtonKind::LinkButton))
-                        .label("Later")
-                        .disabled(downloading)
-                        .on_click(|_, _, cx| dismiss(cx))
-                        .into_any_element(),
-                    AppButton::new("update-install", ButtonLook::Kind(ButtonKind::FormPrimary))
-                        .label(if downloading {
-                            "Downloading\u{2026}"
-                        } else {
-                            "Install and restart"
-                        })
-                        .disabled(downloading)
-                        .on_click(|_, _, cx| install(cx))
-                        .into_any_element(),
-                ],
-            ))
+            .child(form_actions([
+                AppButton::new(
+                    "update-later",
+                    ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
+                )
+                .label("Later")
+                .disabled(downloading)
+                .on_click(|_, _, cx| dismiss(cx))
+                .into_any_element(),
+                AppButton::new(
+                    "update-install",
+                    ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)),
+                )
+                .label(if downloading {
+                    "Downloading\u{2026}"
+                } else {
+                    "Install and restart"
+                })
+                .disabled(downloading)
+                .on_click(|_, _, cx| install(cx))
+                .into_any_element(),
+            ]))
             .into_any_element()
     }
 }

@@ -62,6 +62,8 @@ fn timeline(mits: Vec<MitigationInstance>, hits: &[(f64, f64)]) -> TimelineFile 
             boss_targetable: true,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         });
         instances.push(BossAbilityInstance {
             id: format!("h{i}"),
@@ -112,6 +114,8 @@ fn layouts(tl: &TimelineFile) -> (ChipLayout, ChipLayout) {
             effects: &evaluation.effects,
             blocked_ids: &evaluation.blocked_ids,
         }),
+        &tl.roster,
+        None,
     );
     (plain, evaluated)
 }
@@ -178,9 +182,64 @@ fn a_spread_shield_moves_to_the_cast_that_spread_it() {
         ],
     );
     let (_, evaluated) = layouts(&tl);
-    assert!(shows(&evaluated, 2, 0, "adl") && !shows(&evaluated, 2, 0, "dep"));
-    // On the second of the hand-over only the cast that carries the shield on shows.
-    assert!(!shows(&evaluated, 2, 1, "adl") && shows(&evaluated, 2, 1, "dep"));
-    assert!(shows(&evaluated, 2, 2, "dep"));
-    assert!(!shows(&evaluated, 2, 3, "dep"));
+    // The spreading cast is a badge on the Adloquium, which stays while the spread
+    // shield does.
+    for row in 0..4 {
+        assert!(!shows(&evaluated, 2, row, "dep"), "row {row}");
+    }
+    assert!(shows(&evaluated, 2, 0, "adl") && shows(&evaluated, 2, 1, "adl"));
+    assert!(shows(&evaluated, 2, 2, "adl"));
+    assert!(!shows(&evaluated, 2, 3, "adl"));
+    let home = evaluated
+        .chips("s2", 0)
+        .and_then(|cells| cells.iter().flatten().find(|c| c.instance_id == "adl"))
+        .expect("adloquium home");
+    assert_eq!(home.modifiers.len(), 1);
+    assert_eq!(home.modifiers[0].instance_id, "dep");
+}
+
+#[test]
+fn recitation_and_the_spread_are_both_badges_on_one_adloquium() {
+    let tl = timeline(
+        vec![
+            cast("rec", "sch.recitation", 2, 0.0, None),
+            cast("adl", "sch.adloquium", 2, 5.0, Some(0)),
+            cast("dep", "sch.deployment_tactics", 2, 20.0, Some(0)),
+        ],
+        &[(6.0, 1_000.0), (25.0, 1_000.0)],
+    );
+    let (_, evaluated) = layouts(&tl);
+    let home = evaluated
+        .chips("s2", 0)
+        .and_then(|cells| cells.iter().flatten().find(|c| c.instance_id == "adl"))
+        .expect("adloquium home");
+    let ids: Vec<&str> = home
+        .modifiers
+        .iter()
+        .map(|m| m.instance_id.as_str())
+        .collect();
+    assert_eq!(ids, ["rec", "dep"]);
+    for id in ["rec", "dep"] {
+        assert!(!shows(&evaluated, 2, 0, id) && !shows(&evaluated, 2, 1, id));
+    }
+}
+
+#[test]
+fn a_shield_used_up_by_the_first_of_two_simultaneous_rows_is_first_applied_on_both() {
+    // Adloquium at 0 is used up by the hit at 5; the second hit shares that second.
+    let mut tl = timeline(
+        vec![cast("adl", "sch.adloquium", 2, 0.0, Some(0))],
+        &[(5.0, 100_000.0), (5.0, 1_000.0), (25.0, 1_000.0)],
+    );
+    tl.boss_ability_instances.sort_by(|a, b| a.id.cmp(&b.id));
+    let (_, evaluated) = layouts(&tl);
+    let home = |row: usize| {
+        evaluated
+            .chips("s2", row)
+            .and_then(|cells| cells.iter().flatten().find(|c| c.instance_id == "adl"))
+            .map(|c| c.is_home)
+    };
+    assert_eq!(home(0), Some(true));
+    assert_eq!(home(1), Some(true));
+    assert_eq!(home(2), None);
 }

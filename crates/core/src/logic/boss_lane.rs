@@ -3,13 +3,17 @@
 //!
 //! | Function | What |
 //! |---|---|
-//! | [`phase_prefix_by_id`] | per-instance `"P{n}: "` prefix |
+//! | [`phase_prefix_by_id`] | per-instance `"P2: "` / `"I1: "` prefix |
 //! | [`pack_boss_labels`] | label-strip row packing (items + shift by `start_sec`) |
+//! | [`lane_instances`] | the instances the strip lays out (phase focus, Hide tank busters) |
+//! | [`without_tank_buster_marks`] | damage marks minus the tank-buster-only seconds |
 //! | [`content_height`] | strip + track height |
+//! | [`pinned_cutoff`], [`pinned_offset`] | where the lane pins while scrolling down |
 //! | [`hover_sec`], [`track_click_sec`] | no boss ghost / clicks in the Pre-pull section |
 //! | [`hover_ghost_width_px`] | ghost width |
 //! | [`is_lethal`] | marker lethal flag from the aggregate damage at that time |
 //! | [`marker_layout`] | label top, label dx, leader SVG geometry, pin |
+//! | [`selected_hit_times`] | effect times of the selected placement's hits (canvas highlight) |
 //! | [`marker_title`] | marker tooltip |
 //! | [`marker_target_state`] | needs-target colouring rule |
 //! | [`commit_boss_name`], [`strip_newlines`] | boss-name draft commit |
@@ -20,20 +24,25 @@
 //! `BossPlacementPicker` pick (the placement picker lists `types`; it needs no
 //! further logic). Not extracted (view-only): the centring scroll-into-view effect.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::boss_label_packing::{clamp_label_center, pack_label_rows, PackInput, PackResult};
+use super::damage_chip::DamageMark;
+use super::mit_display::tank_buster_type_ids;
 use super::number_format::to_locale_string;
 use super::timeline_constants::{
     boss_lane_strip_height, estimate_label_width, seconds_to_timecode, BOSS_PIN_HEIGHT,
     BOSS_TRACK_HEIGHT, LABEL_HEIGHT, LABEL_ROW_GAP, STRIP_BOTTOM_PADDING,
 };
+use crate::domain::boss_ability_name::{labelled_name, AliasDisplay};
 use crate::domain::damage::DamageByTime;
-use crate::domain::phases::phase_ordinal_for;
-use crate::domain::tank_buster::tank_buster_summary;
+use crate::domain::hit_series::{find_hit, flat_hits, hit_count, hit_offset, hits_of};
+use crate::domain::phases::phase_label_for;
+use crate::domain::tank_buster::{hit_series, tank_buster_summary};
 use crate::domain::targeting::targeting_for_boss;
 use crate::domain::types::{
-    BossAbilityInstance, BossAbilityType, Phase, MAX_FIGHT_DURATION_SEC, MAX_PRE_PULL_SEC,
+    effective_type, BossAbilityInstance, BossAbilityType, Phase, MAX_FIGHT_DURATION_SEC,
+    MAX_PRE_PULL_SEC,
 };
 
 /// Hard ceiling on the visible width of a marker label.
@@ -47,7 +56,7 @@ pub const BOSS_NAME_PLACEHOLDER: &str = "Boss name";
 pub const START_ARIA_LABEL: &str = "Timeline start (0:00 or a negative pre-pull time)";
 pub const END_ARIA_LABEL: &str = "Fight end (mm:ss)";
 
-/// Per-instance `"P{n}: "` prefix derived from the current phase list. Empty map
+/// Per-instance `"P2: "` / `"I1: "` prefix derived from the current phase list. Empty map
 /// when no user-added phases exist. Used both for label-strip packing (so a prefixed
 /// label's width is measured correctly) and for rendering.
 pub fn phase_prefix_by_id(
@@ -59,11 +68,85 @@ pub fn phase_prefix_by_id(
         return m;
     }
     for inst in instances {
-        if let Some(ord) = phase_ordinal_for(inst.effect_time, phases) {
-            m.insert(inst.id.clone(), format!("P{ord}: "));
+        if let Some(label) = phase_label_for(inst.effect_time, phases) {
+            m.insert(inst.id.clone(), format!("{}: ", label.prefix()));
         }
     }
     m
+}
+
+/// The name a placement's label shows, without the phase prefix: its own label when it
+/// has one, else the type's name as `mode` displays it; a multi-hit series gets
+/// `" x{hits}"` appended, so the whole series reads as one label.
+pub fn marker_base_name(
+    inst: &BossAbilityInstance,
+    ty: &BossAbilityType,
+    mode: AliasDisplay,
+) -> String {
+    let name = labelled_name(inst.label.as_deref(), &ty.name, ty.alias.as_deref(), mode);
+    match hit_count(inst) {
+        1 => name,
+        n => format!("{name} x{n}"),
+    }
+}
+
+/// Horizontal offset in seconds from the placement of each hit after the first (empty
+/// for a plain placement): where the series' extra pins go.
+pub fn extra_hit_offsets(inst: &BossAbilityInstance) -> Vec<f64> {
+    match &inst.series {
+        Some(series) => (1..series.hits.len())
+            .map(|i| hit_offset(series, i))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The leader from a marker's label down to an extra hit's pin `dx_px` right of the
+/// marker, in the same coordinates as [`MarkerLayout::leader`]. `None` when the strip
+/// leaves no room for a leader.
+pub fn hit_leader(layout: &MarkerLayout, dx_px: f64) -> Option<LeaderGeometry> {
+    let svg_top = layout.label_top + LABEL_HEIGHT;
+    let svg_height = layout.pin_top - svg_top;
+    if svg_height <= 0.0 {
+        return None;
+    }
+    let svg_left = layout.label_dx.min(dx_px) - 1.0;
+    Some(LeaderGeometry {
+        svg_left,
+        svg_top,
+        svg_width: (layout.label_dx - dx_px).abs() + 2.0,
+        svg_height,
+        label_x: layout.label_dx - svg_left,
+        pin_x: dx_px - svg_left,
+    })
+}
+
+/// One line per hit of a series (`"Hit 2 @ 0:12"`, with the hit's own label when it has
+/// one), for the marker tooltip. Empty for a plain placement.
+pub fn series_hit_lines(inst: &BossAbilityInstance) -> Vec<String> {
+    if inst.series.is_none() {
+        return Vec::new();
+    }
+    hits_of(inst)
+        .iter()
+        .enumerate()
+        .map(|(i, hit)| {
+            let at = seconds_to_timecode(hit.effect_time);
+            match hit.label.as_deref().filter(|l| !l.is_empty()) {
+                Some(label) => format!("Hit {} @ {at}: {label}", i + 1),
+                None => format!("Hit {} @ {at}", i + 1),
+            }
+        })
+        .collect()
+}
+
+/// The effect times of every hit of the placement that owns `selected_id` (a placement id
+/// or the id of one of its later hits), so the canvas can highlight all its boss lines.
+/// Empty when nothing matches.
+pub fn selected_hit_times(instances: &[BossAbilityInstance], selected_id: &str) -> Vec<f64> {
+    find_hit(instances, selected_id)
+        .map(|r| hits_of(r.instance).iter().map(|h| h.effect_time).collect())
+        .unwrap_or_default()
 }
 
 /// Greedy row-packing for the label strip. Recompute whenever the instances, their
@@ -73,7 +156,7 @@ pub fn phase_prefix_by_id(
 /// end-label could collide with its in-row neighbour. Instances with an unknown type
 /// are skipped. The packer positions by `effect_time * px_per_sec` from the track's
 /// left edge; shifting by `start_sec` lines labels up when a Pre-pull section moves
-/// that edge left of the pull.
+/// that edge left of the pull. Names are measured as `mode` displays them.
 pub fn pack_boss_labels(
     instances: &[BossAbilityInstance],
     types: &[BossAbilityType],
@@ -81,6 +164,7 @@ pub fn pack_boss_labels(
     px_per_sec: f64,
     start_sec: f64,
     lane_width_px: f64,
+    mode: AliasDisplay,
 ) -> PackResult {
     let type_map: HashMap<&str, &BossAbilityType> =
         types.iter().map(|t| (t.id.as_str(), t)).collect();
@@ -92,17 +176,101 @@ pub fn pack_boss_labels(
             Some(PackInput {
                 id: inst.id.clone(),
                 effect_time: inst.effect_time - start_sec,
-                name: format!("{prefix}{}", t.name),
+                name: format!("{prefix}{}", marker_base_name(inst, t, mode)),
             })
         })
         .collect();
     pack_label_rows(&items, px_per_sec, Some(lane_width_px))
 }
 
+/// The instances the label strip lays out: those inside the focused `range`
+/// (`None` = the whole fight) and, with `hide_tank_busters`, only those whose
+/// type is not a tank buster. The range is half-open, so a hit on the next
+/// phase's start belongs to that phase; only a range ending at `fight_end_sec`
+/// includes its end.
+pub fn lane_instances(
+    instances: &[BossAbilityInstance],
+    types: &[BossAbilityType],
+    range: Option<(f64, f64)>,
+    fight_end_sec: f64,
+    hide_tank_busters: bool,
+) -> Vec<BossAbilityInstance> {
+    let busters = if hide_tank_busters {
+        tank_buster_type_ids(types)
+    } else {
+        HashSet::new()
+    };
+    instances
+        .iter()
+        .filter(|i| {
+            range.is_none_or(|(s, e)| {
+                i.effect_time >= s
+                    && (i.effect_time < e || (e >= fight_end_sec && i.effect_time <= e))
+            })
+        })
+        .filter(|i| !busters.contains(&i.type_id))
+        .cloned()
+        .collect()
+}
+
+/// Drops the damage marks whose every boss hit is a tank buster, except lethal
+/// ones (a lethal hit is never hidden).
+pub fn without_tank_buster_marks(
+    marks: &[DamageMark],
+    instances: &[BossAbilityInstance],
+    types: &[BossAbilityType],
+) -> Vec<DamageMark> {
+    let busters = tank_buster_type_ids(types);
+    let mut buster_times = HashSet::new();
+    let mut other_times = HashSet::new();
+    for inst in flat_hits(instances).iter() {
+        let times = if busters.contains(&inst.type_id) {
+            &mut buster_times
+        } else {
+            &mut other_times
+        };
+        times.insert(inst.effect_time.to_bits());
+    }
+    marks
+        .iter()
+        .filter(|m| {
+            let key = m.effect_time.to_bits();
+            m.lethal || !buster_times.contains(&key) || other_times.contains(&key)
+        })
+        .cloned()
+        .collect()
+}
+
 /// `(strip_height, content_height)` for a packed row count.
 pub fn content_height(row_count: usize) -> (f64, f64) {
     let strip = boss_lane_strip_height(row_count);
     (strip, strip + BOSS_TRACK_HEIGHT)
+}
+
+/// Room kept above the topmost visible label when the lane is pinned.
+pub const PINNED_LABEL_PAD: f64 = 4.0;
+
+/// How far the boss lane scrolls before it pins: the empty strip space above the topmost
+/// label on screen (`visible_rows` = its row; `None` = no label on screen, so the whole
+/// strip scrolls away and only the pin track stays). `full_height` pins it right away.
+pub fn pinned_cutoff(strip_height: f64, visible_rows: Option<usize>, full_height: bool) -> f64 {
+    if full_height {
+        return 0.0;
+    }
+    let Some(row) = visible_rows else {
+        return strip_height;
+    };
+    let label_top = strip_height
+        - STRIP_BOTTOM_PADDING
+        - LABEL_HEIGHT
+        - row as f64 * (LABEL_HEIGHT + LABEL_ROW_GAP);
+    (label_top - PINNED_LABEL_PAD).max(0.0)
+}
+
+/// Downward shift that keeps the pinned lane in place once the content has scrolled
+/// `scroll_y` (>= 0) past `cutoff`.
+pub fn pinned_offset(scroll_y: f64, cutoff: f64) -> f64 {
+    (scroll_y - cutoff).max(0.0)
 }
 
 /// The lane is inert (no hover ghost, no clicks) until a boss ability type exists.
@@ -217,7 +385,8 @@ pub fn marker_layout(
 }
 
 /// Marker tooltip: `"{name} @ {m:ss}\n{damage }{damage_type} · {target_pattern}"`
-/// plus warning lines for unset targets / lethal.
+/// plus warning lines for unset targets / lethal. `ty` is the instance's effective
+/// type (see [`effective_type`]).
 pub fn marker_title(
     display_name: &str,
     effect_time: f64,
@@ -230,7 +399,9 @@ pub fn marker_title(
     } else {
         String::new()
     };
-    let tank_buster = tank_buster_summary(ty).map_or(String::new(), |s| format!("\n{s}"));
+    let tank_buster = tank_buster_summary(ty)
+        .or_else(|| hit_series(ty).map(|(hits, _)| format!("{hits} hits")))
+        .map_or(String::new(), |s| format!("\n{s}"));
     format!(
         "{display_name} @ {}\n{damage}{} · {}{tank_buster}{}{}",
         seconds_to_timecode(effect_time),
@@ -260,7 +431,7 @@ pub struct MarkerTargetState {
 }
 
 pub fn marker_target_state(inst: &BossAbilityInstance, ty: &BossAbilityType) -> MarkerTargetState {
-    let t = targeting_for_boss(inst, ty);
+    let t = targeting_for_boss(inst, &effective_type(inst, ty));
     let needs_target = t.max_count > 0;
     MarkerTargetState {
         needs_target,
@@ -346,6 +517,8 @@ mod tests {
             boss_targetable: true,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         }
     }
 
@@ -356,11 +529,13 @@ mod tests {
                 id: "p1".into(),
                 start_time: 0.0,
                 name: "A".into(),
+                kind: Default::default(),
             },
             Phase {
                 id: "p2".into(),
                 start_time: 60.0,
                 name: "B".into(),
+                kind: Default::default(),
             },
         ];
         let m = phase_prefix_by_id(&[inst("a", 10.0), inst("b", 90.0)], &phases);
@@ -381,12 +556,80 @@ mod tests {
             10.0,
             0.0,
             6000.0,
+            AliasDisplay::Official,
         );
         assert_eq!(r.row_count, 2); // a and b collide at 10 px/s
         assert!(!r.row_by_instance_id.contains_key("z"));
         assert_eq!(
             content_height(2),
             (boss_lane_strip_height(2), boss_lane_strip_height(2) + 64.0)
+        );
+    }
+
+    #[test]
+    fn prefixes_label_an_intermission_i1_and_the_next_phase_p2() {
+        let mut phases = vec![
+            Phase {
+                id: "p1".into(),
+                start_time: 0.0,
+                name: "A".into(),
+                kind: Default::default(),
+            },
+            Phase {
+                id: "p2".into(),
+                start_time: 60.0,
+                name: "B".into(),
+                kind: crate::domain::types::PhaseKind::Intermission,
+            },
+            Phase {
+                id: "p3".into(),
+                start_time: 120.0,
+                name: "C".into(),
+                kind: Default::default(),
+            },
+        ];
+        let m = phase_prefix_by_id(
+            &[inst("a", 10.0), inst("b", 90.0), inst("c", 130.0)],
+            &phases,
+        );
+        assert_eq!(m.get("a").map(String::as_str), Some("P1: "));
+        assert_eq!(m.get("b").map(String::as_str), Some("I1: "));
+        assert_eq!(m.get("c").map(String::as_str), Some("P2: "));
+        phases.clear();
+        assert!(phase_prefix_by_id(&[inst("a", 10.0)], &phases).is_empty());
+    }
+
+    #[test]
+    fn packing_measures_the_displayed_alias() {
+        // A long official name collides with its neighbour; the short alias does not.
+        let mut long = ty("An Extremely Long Official Ability Name");
+        long.alias = Some("Short".into());
+        let pack = |mode| {
+            pack_boss_labels(
+                &[inst("a", 10.0), inst("b", 20.0)],
+                &[long.clone()],
+                &HashMap::new(),
+                10.0,
+                0.0,
+                6000.0,
+                mode,
+            )
+            .row_count
+        };
+        assert_eq!(pack(AliasDisplay::Official), 2);
+        assert_eq!(pack(AliasDisplay::Alias), 1);
+    }
+
+    #[test]
+    fn a_multi_hit_ability_says_how_many_hits() {
+        let mut t = ty("Cleave");
+        t.multi_hit = Some(crate::domain::types::MultiHit {
+            hits: 3,
+            hit_spacing_sec: 2.0,
+        });
+        assert_eq!(
+            marker_title("Cleave", 5.0, &t, false, false),
+            "Cleave @ 0:05\n80,000 physical · raidwide\n3 hits"
         );
     }
 
@@ -438,6 +681,31 @@ mod tests {
     }
 
     #[test]
+    fn pinned_cutoff_keeps_the_topmost_visible_label() {
+        let strip = boss_lane_strip_height(4); // 4 + 4*18 + 3*4 = 88
+        assert_eq!(strip, 88.0);
+        // No label on screen: the whole strip scrolls away.
+        assert_eq!(pinned_cutoff(strip, None, false), strip);
+        // Row 0 sits at 88 - 4 - 18 = 66; keep 4px above it.
+        assert_eq!(pinned_cutoff(strip, Some(0), false), 62.0);
+        // The top row of a full strip leaves nothing to scroll away.
+        assert_eq!(pinned_cutoff(strip, Some(2), false), 18.0);
+        assert_eq!(pinned_cutoff(strip, Some(3), false), 0.0);
+        // Full height pins at once, whatever is visible.
+        assert_eq!(pinned_cutoff(strip, Some(0), true), 0.0);
+        assert_eq!(pinned_cutoff(strip, None, true), 0.0);
+    }
+
+    #[test]
+    fn pinned_offset_starts_once_the_cutoff_has_scrolled_away() {
+        assert_eq!(pinned_offset(0.0, 40.0), 0.0);
+        assert_eq!(pinned_offset(30.0, 40.0), 0.0);
+        assert_eq!(pinned_offset(40.0, 40.0), 0.0);
+        assert_eq!(pinned_offset(250.0, 40.0), 210.0);
+        assert_eq!(pinned_offset(250.0, 0.0), 250.0);
+    }
+
+    #[test]
     fn hover_and_click_ignore_the_pre_pull_section() {
         assert_eq!(hover_sec(-1.0), None);
         assert_eq!(hover_sec(0.0), Some(0.0));
@@ -482,5 +750,190 @@ mod tests {
     #[test]
     fn lethal_flag_reads_the_aggregate_damage_at_the_time() {
         assert!(!is_lethal(&DamageByTime::default(), 10.0));
+    }
+
+    fn buster_type() -> BossAbilityType {
+        BossAbilityType {
+            id: "tb".into(),
+            tank_buster: Some(crate::domain::types::TankBuster::DEFAULT),
+            target_pattern: TargetPattern::Targeted,
+            ..ty("Buster")
+        }
+    }
+
+    fn typed(id: &str, type_id: &str, t: f64) -> BossAbilityInstance {
+        BossAbilityInstance {
+            type_id: type_id.into(),
+            ..inst(id, t)
+        }
+    }
+
+    fn mark(t: f64, lethal: bool) -> DamageMark {
+        DamageMark {
+            id: format!("t-{t}"),
+            effect_time: t,
+            damage: 1.0,
+            hp_after: 1.0,
+            hp_before: 2.0,
+            shields_after: 0.0,
+            max_hp: 2.0,
+            lethal,
+            no_full_heal: false,
+        }
+    }
+
+    #[test]
+    fn lane_instances_keep_only_the_focused_range() {
+        let types = [ty("A")];
+        let all = [inst("a", 5.0), inst("b", 20.0), inst("c", 45.0)];
+        let ids = |r| -> Vec<String> {
+            lane_instances(&all, &types, r, 45.0, false)
+                .into_iter()
+                .map(|i| i.id)
+                .collect()
+        };
+        assert_eq!(ids(None), ["a", "b", "c"]);
+        assert_eq!(ids(Some((10.0, 40.0))), ["b"]);
+        assert_eq!(ids(Some((5.0, 45.0))), ["a", "b", "c"]);
+        // A hit on the next phase's start is not part of this phase.
+        assert_eq!(ids(Some((5.0, 20.0))), ["a"]);
+    }
+
+    #[test]
+    fn lane_instances_drop_tank_busters_when_hidden() {
+        let types = [ty("A"), buster_type()];
+        let all = [typed("a", "t", 5.0), typed("b", "tb", 8.0)];
+        assert_eq!(lane_instances(&all, &types, None, 0.0, false).len(), 2);
+        let shown = lane_instances(&all, &types, None, 0.0, true);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, "a");
+    }
+
+    #[test]
+    fn hidden_range_instances_do_not_inflate_the_packed_rows() {
+        let types = [ty("A very long ability name")];
+        let all: Vec<_> = (0..6)
+            .map(|i| inst(&format!("i{i}"), f64::from(i)))
+            .collect();
+        let pack = |list: &[BossAbilityInstance]| {
+            pack_boss_labels(
+                list,
+                &types,
+                &HashMap::new(),
+                10.0,
+                0.0,
+                600.0,
+                AliasDisplay::Official,
+            )
+            .row_count
+        };
+        let focused = lane_instances(&all, &types, Some((0.0, 0.0)), 0.0, false);
+        assert_eq!(focused.len(), 1);
+        assert!(pack(&focused) < pack(&all));
+    }
+
+    #[test]
+    fn tank_buster_only_seconds_lose_their_marks_unless_lethal() {
+        let types = [ty("A"), buster_type()];
+        let all = [
+            typed("a", "tb", 10.0),
+            typed("b", "tb", 20.0),
+            typed("c", "t", 20.0),
+            typed("d", "tb", 30.0),
+            typed("e", "t", 40.0),
+        ];
+        let marks = [
+            mark(10.0, false),
+            mark(20.0, false),
+            mark(30.0, true),
+            mark(40.0, false),
+        ];
+        let kept: Vec<f64> = without_tank_buster_marks(&marks, &all, &types)
+            .iter()
+            .map(|m| m.effect_time)
+            .collect();
+        // 10 is buster-only (hidden), 20 is shared, 30 is a lethal buster, 40 is no buster.
+        assert_eq!(kept, [20.0, 30.0, 40.0]);
+    }
+
+    fn series_inst(id: &str, t: f64, hits: u8) -> BossAbilityInstance {
+        use crate::domain::types::{HitSeries, SeriesHit};
+        let mut i = inst(id, t);
+        i.series = Some(HitSeries {
+            hit_spacing_sec: 3.0,
+            hits: (0..hits)
+                .map(|n| SeriesHit {
+                    id: if n == 0 {
+                        id.to_string()
+                    } else {
+                        format!("{id}-{n}")
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        i
+    }
+
+    #[test]
+    fn a_series_is_one_label_with_its_hit_count() {
+        let c = ty("Fell Forces");
+        let series = series_inst("a", 10.0, 3);
+        assert_eq!(
+            marker_base_name(&series, &c, AliasDisplay::Official),
+            "Fell Forces x3"
+        );
+        let mut plain = inst("b", 10.0);
+        assert_eq!(
+            marker_base_name(&plain, &c, AliasDisplay::Official),
+            "Fell Forces"
+        );
+        plain.label = Some(" Soak ".into());
+        assert_eq!(marker_base_name(&plain, &c, AliasDisplay::Official), "Soak");
+        let r = pack_boss_labels(
+            &[series],
+            &[c],
+            &HashMap::new(),
+            10.0,
+            0.0,
+            6000.0,
+            AliasDisplay::Official,
+        );
+        assert_eq!(r.row_by_instance_id.len(), 1);
+    }
+
+    #[test]
+    fn a_series_exposes_its_extra_hits_and_tooltip_lines() {
+        let series = series_inst("a", 10.0, 3);
+        assert_eq!(extra_hit_offsets(&series), vec![3.0, 6.0]);
+        assert!(extra_hit_offsets(&inst("b", 1.0)).is_empty());
+        let lines = series_hit_lines(&series);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1], "Hit 2 @ 0:13");
+        assert!(series_hit_lines(&inst("b", 1.0)).is_empty());
+    }
+
+    #[test]
+    fn the_selected_series_reports_all_its_hit_times() {
+        let series = series_inst("a", 10.0, 3);
+        assert_eq!(
+            selected_hit_times(std::slice::from_ref(&series), "a"),
+            vec![10.0, 13.0, 16.0]
+        );
+        let later = series.series.as_ref().unwrap().hits[1].id.clone();
+        assert_eq!(
+            selected_hit_times(std::slice::from_ref(&series), &later).len(),
+            3
+        );
+        assert!(selected_hit_times(&[series], "nope").is_empty());
+    }
+
+    #[test]
+    fn an_extra_hit_leader_runs_from_the_label_to_the_hit_pin() {
+        let l = marker_layout(10.0, "Cleave x3", 0, 60.0, 0.0, 10.0, 6000.0);
+        let g = hit_leader(&l, 30.0).expect("room for a leader");
+        assert_eq!(g.svg_top, l.label_top + LABEL_HEIGHT);
+        assert_eq!(g.svg_height, l.pin_top - g.svg_top);
+        assert_eq!(g.pin_x - g.label_x, 30.0 - l.label_dx);
     }
 }

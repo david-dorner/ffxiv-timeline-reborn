@@ -10,7 +10,7 @@ use gpui::{div, prelude::*, px, Context, IntoElement, Render, Subscription, Wind
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
         modal::{form_actions, Modal},
         shared::observe_state,
@@ -125,30 +125,27 @@ impl Render for ClearTimelineModal {
                     .text_color(rgb_hex(theme::TEXT_TOGGLE))
                     .child("Roster, boss name, and fight length are kept."),
             )
-            .child(form_actions(
-                0.75,
-                [
-                    AppButton::new(
-                        "clear-timeline-cancel",
-                        ButtonLook::Kind(ButtonKind::LinkButton),
-                    )
-                    .label("Cancel")
-                    .on_click(|_, _, cx| close(cx))
-                    .into_any_element(),
-                    AppButton::new(
-                        "clear-timeline-confirm",
-                        ButtonLook::Kind(ButtonKind::DangerConfirm),
-                    )
-                    .label("Clear")
-                    .on_click(|_, _, cx| {
-                        AppState::get(cx).update(cx, |s, cx| {
-                            s.edit(cx, |store, _| store.clear_timeline());
-                            s.close_modal(cx);
-                        });
-                    })
-                    .into_any_element(),
-                ],
-            ))
+            .child(form_actions([
+                AppButton::new(
+                    "clear-timeline-cancel",
+                    ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
+                )
+                .label("Cancel")
+                .on_click(|_, _, cx| close(cx))
+                .into_any_element(),
+                AppButton::new(
+                    "clear-timeline-confirm",
+                    ButtonLook::Kind(ButtonKind::Danger(ButtonSize::Regular)),
+                )
+                .label("Clear")
+                .on_click(|_, _, cx| {
+                    AppState::get(cx).update(cx, |s, cx| {
+                        s.edit(cx, |store, _| store.clear_timeline());
+                        s.close_modal(cx);
+                    });
+                })
+                .into_any_element(),
+            ]))
     }
 }
 

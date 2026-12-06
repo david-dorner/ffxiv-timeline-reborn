@@ -21,8 +21,9 @@ use crate::ui::{
     theme::{self, rgb_hex},
 };
 
-/// `deferred` priority of the popup list (above the target pickers' 50).
-const POPUP_PRIORITY: usize = 60;
+/// `deferred` priority of the popup list: above the target pickers' 50 and the modal
+/// backdrop's 100 (a select inside a modal), below the menu bar's 200.
+const POPUP_PRIORITY: usize = 150;
 
 /// How long a pause ends a type-ahead search.
 const TYPE_AHEAD_RESET: Duration = Duration::from_millis(1000);
@@ -36,66 +37,53 @@ const POPUP_BORDER: theme::Token = theme::SELECT_POPUP_BORDER;
 /// Where the select is used; sets its size and colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectLook {
-    /// Select of an expanded type: `0.25rem 0.35rem` padding, 0.8rem text, `#3a3a3a` border.
-    TypeField,
-    /// Select of the new-type form: `0.3rem 0.4rem` padding, 0.85rem text, `#444` border.
-    FormField,
-    /// Type select of the simple grid's add row: 26px high, `0 0.4rem` padding, 0.78rem Arial,
-    /// `#2a2a2a` on `#444`, as wide as its widest option.
+    /// Modals and forms: 28px high, 0.85rem text, `#444` border.
+    Regular,
+    /// Sidebars, inline rows and toolbars: 24px high, 0.78rem text, `#444` border.
+    Compact,
+    /// `Compact`, as wide as its widest option (the add row, phase and attribution selects).
     AddRow,
 }
 
 impl SelectLook {
+    fn is_regular(self) -> bool {
+        matches!(self, SelectLook::Regular)
+    }
+
     fn font_rem(self) -> f32 {
-        match self {
-            SelectLook::TypeField => 0.8,
-            SelectLook::FormField => 0.85,
-            SelectLook::AddRow => 0.78,
+        if self.is_regular() {
+            0.85
+        } else {
+            0.78
+        }
+    }
+
+    fn height(self) -> f32 {
+        if self.is_regular() {
+            theme::CONTROL_HEIGHT_REGULAR
+        } else {
+            theme::CONTROL_HEIGHT_COMPACT
         }
     }
 
     fn pad_x(self) -> f32 {
-        match self {
-            SelectLook::TypeField => 0.35,
-            SelectLook::FormField | SelectLook::AddRow => 0.4,
-        }
-    }
-
-    fn pad_y(self) -> f32 {
-        match self {
-            SelectLook::TypeField => 0.25,
-            SelectLook::FormField => 0.3,
-            SelectLook::AddRow => 0.0,
-        }
+        0.4
     }
 
     fn border(self) -> theme::Token {
-        match self {
-            SelectLook::TypeField => theme::BORDER_SUBTLE,
-            SelectLook::FormField | SelectLook::AddRow => theme::BORDER_FIELD,
-        }
+        theme::BORDER_FIELD
     }
 
     fn background(self) -> theme::Token {
-        match self {
-            SelectLook::AddRow => theme::BG_BUTTON,
-            _ => theme::BG_FIELD,
-        }
+        theme::BG_FIELD
     }
 
-    /// Font family: Arial for the add row; the panels' selects keep the page font.
     fn font_family(self) -> &'static str {
-        match self {
-            SelectLook::AddRow => "Arial",
-            _ => theme::FONT_FAMILY,
-        }
+        theme::FONT_FAMILY
     }
 
     fn text(self) -> theme::Token {
-        match self {
-            SelectLook::AddRow => theme::TEXT_TOGGLE,
-            _ => theme::TEXT,
-        }
+        theme::TEXT
     }
 }
 
@@ -340,13 +328,7 @@ impl Render for SelectField {
         let look = self.look;
         let font_rem = look.font_rem();
         let font_px = font_rem * theme::REM;
-        // Normal line height plus 1px above and below inside the padding.
-        let inner = f32::from(theme::line_normal(font_px)) + 2.0;
-        let height = if look == SelectLook::AddRow {
-            26.0
-        } else {
-            2.0 + 2.0 * look.pad_y() * theme::REM + inner
-        };
+        let height = look.height();
         let family = look.font_family();
         // The add row's select is as wide as its widest option plus padding, border and arrow;
         // the panels' selects fill their column.
@@ -474,10 +456,7 @@ impl Render for SelectField {
                 .font_family(family)
                 .text_size(theme::rem(font_rem))
                 .line_height(theme::line_height(0.0, font_rem))
-                .text_color(text_color)
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, _| {})
-                .child(closer);
+                .text_color(text_color);
             for (i, option) in self.options.iter().enumerate() {
                 let highlighted = i == self.highlight;
                 list = list.child(
@@ -503,7 +482,16 @@ impl Render for SelectField {
                 anchored()
                     .anchor(Anchor::TopLeft)
                     .attach(target, Anchor::BottomLeft)
-                    .child(list),
+                    // The closer sits outside the scrolling list so its bounds stay put.
+                    .child(
+                        div()
+                            .w(width)
+                            .relative()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+                            .child(closer)
+                            .child(list),
+                    ),
             )
             .with_priority(POPUP_PRIORITY)
         });

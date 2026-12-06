@@ -16,26 +16,32 @@ use crate::domain::barrier_size::{clamp_mind, clamp_strength};
 use crate::domain::coverage::{hit_lands_on, resolve_hit};
 use crate::domain::damage::MitTypeLookup;
 use crate::domain::evaluate_timeline::{compute_gating_states, resolve_mits};
+use crate::domain::hit_series::{
+    find_hit, flat_hits, last_hit_offset, resize_series, trim_series_to,
+};
 use crate::domain::job_hp::{
     clamp_slot_hp, job_has_mind, job_has_strength, resolve_default_hp, resolve_default_mind,
     resolve_default_strength, JobHpDefaults,
 };
+use crate::domain::phases::{default_phase_name, phase_labels};
 use crate::domain::placement::{
     child_zone, first_free_child_time, parent_window_for_child, GATED_CHILD_MIN_GAP_SECONDS,
 };
 use crate::domain::sanitize_text::{
     normalize_name_for_compare, sanitize_description, sanitize_single_line_name,
 };
-use crate::domain::tank_buster::follow_up_times;
+use crate::domain::tank_buster::hit_series;
 use crate::domain::types::{
-    child_auto_spawns, instance_active_duration_seconds, round_half_up, AmountRule,
-    BossAbilityInstance, BossAbilityType, BossTimelineFile, DamageType, FirstDraw, Job, JobOrUnset,
-    MitAffects, MitigationInstance, MitigationType, Phase, PlayerSlot, Roster, TankBuster,
-    TargetPattern, TimelineFile, MAX_BASE_DAMAGE, MAX_BOSS_ABILITY_INSTANCES,
-    MAX_BOSS_ABILITY_TYPES, MAX_DESC_LEN, MAX_FIGHT_DURATION_SEC, MAX_MITIGATION_INSTANCES,
-    MAX_NAME_LEN, MAX_PHASES, MAX_PRE_PULL_SEC,
+    child_auto_spawns, effective_type, instance_active_duration_seconds, round_half_up, AmountRule,
+    BossAbilityInstance, BossAbilityType, BossInstanceOverrides, BossTimelineFile, DamageType,
+    FirstDraw, Job, JobOrUnset, MitAffects, MitigationInstance, MitigationType, MultiHit, Phase,
+    PhaseKind, PlayerSlot, Roster, TankBuster, TargetPattern, TimelineFile,
+    DEFAULT_HIT_SPACING_SEC, MAX_BASE_DAMAGE, MAX_BOSS_ABILITY_INSTANCES, MAX_BOSS_ABILITY_TYPES,
+    MAX_DESC_LEN, MAX_FIGHT_DURATION_SEC, MAX_MITIGATION_INSTANCES, MAX_NAME_LEN, MAX_PHASES,
+    MAX_PRE_PULL_SEC,
 };
 use crate::persistence::serialize::new_timeline as make_new_timeline;
+use crate::state::clipboard::ClipboardItem;
 use crate::util::{format_number, new_id, now_iso, trim_whitespace, truncate_utf16};
 
 // Plausible FFXIV per-slot HP range -- defined in the pure domain layer so the
@@ -56,11 +62,16 @@ pub struct BossTypeInput {
     pub description: Option<String>,
     /// Present => a tank buster.
     pub tank_buster: Option<TankBuster>,
+    /// Blank = no alias.
+    pub alias: Option<String>,
+    /// Hit series of a regular ability; ignored for a tank buster and for one hit.
+    pub multi_hit: Option<MultiHit>,
 }
 
 /// Partial update of a [`BossTypeInput`]. `None` = leave the field unchanged.
 /// (No field needs `Option<Option<_>>`; an emptied description is
-/// stored as `Some("")`.)
+/// stored as `Some("")`, a blank alias clears it, and a `multi_hit` of one hit
+/// clears the series.)
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BossTypePatch {
     pub name: Option<String>,
@@ -71,6 +82,18 @@ pub struct BossTypePatch {
     pub description: Option<String>,
     /// Tank-buster settings; only applies to a type that already is a tank buster.
     pub tank_buster: Option<TankBuster>,
+    pub alias: Option<String>,
+    /// Only applies to a type that is not a tank buster.
+    pub multi_hit: Option<MultiHit>,
+}
+
+/// What [`TimelineStore::paste_clipboard_item`] created.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pasted {
+    pub kind: SelectedKind,
+    pub id: String,
+    /// Where the copy landed, after clamping to the legal range.
+    pub effect_time: f64,
 }
 
 /// Fields of a new boss ability instance (everything but its id, observed damage
@@ -80,6 +103,12 @@ pub struct BossInstanceInput {
     pub type_id: String,
     pub effect_time: f64,
     pub target_slot_ids: Vec<String>,
+    pub overrides: BossInstanceOverrides,
+    /// Hits this placement lands; `None` = the type's own series. Two or more make
+    /// one placement owning a [`HitSeries`](crate::domain::types::HitSeries).
+    pub hits: Option<u8>,
+    /// Spacing of those hits; `None` = the type's own spacing.
+    pub hit_spacing_sec: Option<f64>,
 }
 
 /// Partial update of a [`BossInstanceInput`].
@@ -88,6 +117,33 @@ pub struct BossInstancePatch {
     pub type_id: Option<String>,
     pub effect_time: Option<f64>,
     pub target_slot_ids: Option<Vec<String>>,
+    /// Replaces the whole set of overrides.
+    pub overrides: Option<BossInstanceOverrides>,
+    /// The placement's label; blank clears it.
+    pub label: Option<String>,
+}
+
+/// Partial update of the hit series of a placement. `None` = leave unchanged.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BossSeriesPatch {
+    /// `1..=MAX_TANK_BUSTER_HITS`; 1 makes the placement a single hit again.
+    pub hits: Option<u8>,
+    /// Whole seconds between hits that have no offset of their own.
+    pub hit_spacing_sec: Option<f64>,
+}
+
+/// Partial update of one hit of a series. `None` = leave unchanged.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeriesHitPatch {
+    /// Seconds after the placement's effect time: `Some(None)` returns the hit to
+    /// the spacing. Ignored on the first hit.
+    pub offset_sec: Option<Option<f64>>,
+    /// The hit's label; blank clears it.
+    pub label: Option<String>,
+    /// Replaces the hit's own overrides (applied over the placement's).
+    pub overrides: Option<BossInstanceOverrides>,
+    /// The hit's own targets: `Some(None)` returns the hit to the placement's.
+    pub target_slot_ids: Option<Option<Vec<String>>>,
 }
 
 /// Fields of a new mitigation instance (everything but its id and coverage
@@ -135,6 +191,7 @@ pub struct MitInstancePatch {
 pub struct PhaseInput {
     pub start_time: f64,
     pub name: String,
+    pub kind: PhaseKind,
 }
 
 /// One entry of the `updates` batch of [`TimelineStore::apply_gated_restack`].
@@ -174,10 +231,11 @@ impl LimitCollection {
 /// exceeded and rejected phase edit. `Display` is the user-facing message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
-    /// Boss ability type names are unique within a timeline. Compared
-    /// case-insensitively after trim so "Replication I" and " replication i "
+    /// Boss ability type names are unique within a timeline among tank busters and
+    /// among regular abilities (a buster and a regular ability may share one).
+    /// Compared case-insensitively after trim so "Replication I" and " replication i "
     /// collide. Carries the clipped (stored-form) name.
-    DuplicateName(String),
+    DuplicateName { name: String, tank_buster: bool },
     /// Required name fields (today: boss ability type name) must contain at least
     /// one non-whitespace character. UI surfaces this as a field error; the store
     /// rejects to defend non-UI callers.
@@ -194,10 +252,15 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreError::DuplicateName(name) => {
+            StoreError::DuplicateName { name, tank_buster } => {
+                let kind = if *tank_buster {
+                    "tank buster"
+                } else {
+                    "boss ability"
+                };
                 write!(
                     f,
-                    "A boss ability named \"{name}\" already exists in this timeline."
+                    "A {kind} named \"{name}\" already exists in this timeline."
                 )
             }
             StoreError::EmptyName => f.write_str("Name is required."),
@@ -238,6 +301,39 @@ fn normalize_tank_buster_pattern(t: &mut BossAbilityType) {
     }
 }
 
+/// Overrides as stored: damage clamped, and every field that matches `ty` (or does not
+/// apply to it -- a raidwide buster, `all_tanks` on a regular ability) dropped.
+fn normalize_overrides(o: &BossInstanceOverrides, ty: &BossAbilityType) -> BossInstanceOverrides {
+    let is_buster = ty.tank_buster.is_some();
+    BossInstanceOverrides {
+        base_damage: o
+            .base_damage
+            .map(clamp_base_damage)
+            .filter(|v| *v != ty.base_damage),
+        damage_type: o.damage_type.filter(|v| *v != ty.damage_type),
+        target_pattern: o
+            .target_pattern
+            .filter(|v| *v != ty.target_pattern && !(is_buster && *v == TargetPattern::Raidwide)),
+        boss_targetable: o.boss_targetable.filter(|v| *v != ty.boss_targetable),
+        all_tanks: o
+            .all_tanks
+            .filter(|v| ty.tank_buster.is_some_and(|tb| tb.all_tanks != *v)),
+    }
+}
+
+/// A regular ability's series as stored: clamped, and absent for a single hit.
+fn normalize_multi_hit(mh: Option<MultiHit>) -> Option<MultiHit> {
+    mh.map(MultiHit::clamped).filter(|mh| mh.hits > 1)
+}
+
+/// The number in a default phase name (`"Phase 3"`, `"Intermission 1"`), if it is one.
+fn is_default_phase_name(name: &str) -> bool {
+    ["Phase ", "Intermission "].iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
 fn clamp_base_damage(n: f64) -> f64 {
     MAX_BASE_DAMAGE.min(0.0_f64.max(round_half_up(n)))
 }
@@ -246,6 +342,11 @@ fn clamp_base_damage(n: f64) -> f64 {
 fn clip_name(s: &str) -> String {
     let sanitized = sanitize_single_line_name(s);
     truncate_utf16(&sanitized, MAX_NAME_LEN).to_string()
+}
+
+/// A trimmed alias; `None` when nothing is left.
+fn clip_alias(s: &str) -> Option<String> {
+    Some(clip_name_trimmed(s)).filter(|a| !a.is_empty())
 }
 
 /// Same as [`clip_name`], then trimmed.
@@ -300,6 +401,15 @@ impl TimelineStore {
 
     pub fn selected_instance(&self) -> Option<&SelectedInstance> {
         self.selected_instance.as_ref()
+    }
+
+    /// Index of the placement owning the selected boss hit in `tl`, if any.
+    fn selected_boss_index(&self, tl: &TimelineFile) -> Option<usize> {
+        let sel = self
+            .selected_instance
+            .as_ref()
+            .filter(|s| s.kind == SelectedKind::Boss)?;
+        find_hit(&tl.boss_ability_instances, &sel.id).map(|r| r.instance_index)
     }
 
     /// A private deep copy of the current document to edit; `None` without one.
@@ -380,10 +490,7 @@ impl TimelineStore {
         let max_effect = imported
             .boss_ability_instances
             .iter()
-            .fold(
-                0.0_f64,
-                |m, i| if i.effect_time > m { i.effect_time } else { m },
-            );
+            .fold(0.0_f64, |m, i| m.max(i.effect_time + last_hit_offset(i)));
         // Extend upward to fit the import, but never past MAX_FIGHT_DURATION_SEC.
         // Instances/phases past the cap are culled the same way set_fight_duration
         // does -- the cap is the app-wide invariant, not import-exempt.
@@ -394,6 +501,10 @@ impl TimelineStore {
             .iter()
             .filter(|i| i.effect_time <= next_duration)
             .cloned()
+            .map(|mut i| {
+                trim_series_to(&mut i, next_duration);
+                i
+            })
             .collect();
         let culled_phases: Vec<Phase> = imported
             .phases
@@ -448,6 +559,9 @@ impl TimelineStore {
         let clamped = MAX_FIGHT_DURATION_SEC.min(1.0_f64.max(round_half_up(sec)));
         next.boss_ability_instances
             .retain(|i| i.effect_time <= clamped);
+        for inst in &mut next.boss_ability_instances {
+            trim_series_to(inst, clamped);
+        }
         // A mit's footprint may legally extend past the timeline end (the buff
         // outlasts the encounter); only drop mits whose effect_time itself is
         // now past the new end.
@@ -464,7 +578,7 @@ impl TimelineStore {
         let selection_still_valid = match &self.selected_instance {
             None => true,
             Some(sel) => match sel.kind {
-                SelectedKind::Boss => next.boss_ability_instances.iter().any(|i| i.id == sel.id),
+                SelectedKind::Boss => find_hit(&next.boss_ability_instances, &sel.id).is_some(),
                 SelectedKind::Mit => next.mitigation_instances.iter().any(|m| m.id == sel.id),
             },
         };
@@ -765,12 +879,15 @@ impl TimelineStore {
                 });
             }
             let target = normalize_name_for_compare(&clipped_name);
-            if tl
-                .boss_ability_types
-                .iter()
-                .any(|t| normalize_name_for_compare(&t.name) == target)
-            {
-                return Err(StoreError::DuplicateName(clipped_name));
+            let is_buster = input.tank_buster.is_some();
+            if tl.boss_ability_types.iter().any(|t| {
+                t.tank_buster.is_some() == is_buster
+                    && normalize_name_for_compare(&t.name) == target
+            }) {
+                return Err(StoreError::DuplicateName {
+                    name: clipped_name,
+                    tank_buster: is_buster,
+                });
             }
         }
         let Some(mut next) = self.working_copy() else {
@@ -785,6 +902,12 @@ impl TimelineStore {
             boss_targetable: input.boss_targetable,
             description: input.description.as_deref().map(clip_description),
             tank_buster: input.tank_buster.map(TankBuster::clamped),
+            alias: input.alias.as_deref().and_then(clip_alias),
+            multi_hit: if input.tank_buster.is_some() {
+                None
+            } else {
+                normalize_multi_hit(input.multi_hit)
+            },
         });
         if let Some(t) = next.boss_ability_types.last_mut() {
             normalize_tank_buster_pattern(t);
@@ -809,12 +932,21 @@ impl TimelineStore {
                 return Err(StoreError::EmptyName);
             }
             let target = normalize_name_for_compare(name);
-            if tl
+            // A type's kind never changes, so its own kind scopes the comparison.
+            let is_buster = tl
                 .boss_ability_types
                 .iter()
-                .any(|t| t.id != id && normalize_name_for_compare(&t.name) == target)
-            {
-                return Err(StoreError::DuplicateName(name.clone()));
+                .find(|t| t.id == id)
+                .is_some_and(|t| t.tank_buster.is_some());
+            if tl.boss_ability_types.iter().any(|t| {
+                t.id != id
+                    && t.tank_buster.is_some() == is_buster
+                    && normalize_name_for_compare(&t.name) == target
+            }) {
+                return Err(StoreError::DuplicateName {
+                    name: name.clone(),
+                    tank_buster: is_buster,
+                });
             }
         }
         let mut next = tl.clone();
@@ -840,10 +972,32 @@ impl TimelineStore {
             if let (Some(tank_buster), Some(_)) = (patch.tank_buster, t.tank_buster) {
                 t.tank_buster = Some(tank_buster.clamped());
             }
+            if let Some(alias) = &patch.alias {
+                t.alias = clip_alias(alias);
+            }
+            if let (Some(multi_hit), None) = (patch.multi_hit, t.tank_buster) {
+                t.multi_hit = normalize_multi_hit(Some(multi_hit));
+            }
             normalize_tank_buster_pattern(t);
         }
         self.install(next);
         Ok(())
+    }
+
+    /// Move the boss ability type at `from` to `to`, shifting the rest. The array order
+    /// is the custom order shown by the pickers. Out-of-range or no-op indices are
+    /// ignored (same `Arc`, no stamp).
+    pub fn reorder_boss_ability_type(&mut self, from: usize, to: usize) {
+        let Some(tl) = self.timeline.as_deref() else {
+            return;
+        };
+        let n = tl.boss_ability_types.len();
+        if from == to || from >= n || to >= n {
+            return;
+        }
+        let mut next = tl.clone();
+        move_within(&mut next.boss_ability_types, from, to);
+        self.install(next);
     }
 
     /// Cascade: removing a type also removes its instances. Clears the selection
@@ -852,13 +1006,9 @@ impl TimelineStore {
         let Some(mut next) = self.working_copy() else {
             return;
         };
-        let clear_selection = match &self.selected_instance {
-            Some(sel) if sel.kind == SelectedKind::Boss => next
-                .boss_ability_instances
-                .iter()
-                .any(|i| i.type_id == id && i.id == sel.id),
-            _ => false,
-        };
+        let clear_selection = self
+            .selected_boss_index(&next)
+            .is_some_and(|ix| next.boss_ability_instances[ix].type_id == id);
         next.boss_ability_types.retain(|t| t.id != id);
         next.boss_ability_instances.retain(|i| i.type_id != id);
         self.install(next);
@@ -870,10 +1020,11 @@ impl TimelineStore {
     // ── Boss ability instances ──
 
     /// Returns the new instance's id. With no loaded timeline nothing is added but
-    /// an id is still returned. `type_id` is not checked. A tank buster of several
-    /// hits adds its follow-up hits too (one instance per hit, `hit_spacing_sec`
-    /// apart, the same targets); hits past the fight's End, or past the instance
-    /// cap, are left out. The returned id is the first hit's.
+    /// an id is still returned. `type_id` is not checked. A type of several hits (or an
+    /// input that asks for them) adds one placement owning that many hits,
+    /// `hit_spacing_sec` apart (see [`HitSeries`](crate::domain::types::HitSeries));
+    /// hits past the fight's End are left out. The returned id is the placement's,
+    /// which is also its first hit's.
     pub fn add_boss_ability_instance(
         &mut self,
         input: BossInstanceInput,
@@ -890,74 +1041,184 @@ impl TimelineStore {
         let Some(mut next) = self.working_copy() else {
             return Ok(id);
         };
-        next.boss_ability_instances.push(BossAbilityInstance {
-            id: id.clone(),
-            type_id: input.type_id.clone(),
-            effect_time: input.effect_time,
-            target_slot_ids: input.target_slot_ids.clone(),
-            no_full_heal_slot_ids: Vec::new(),
-            observed_damage: Vec::new(),
-        });
-        let follow_ups = follow_up_times(
-            next.boss_ability_types
-                .iter()
-                .find(|t| t.id == input.type_id),
-            input.effect_time,
-            next.metadata.fight_duration_sec,
-        );
-        for time in follow_ups {
-            if next.boss_ability_instances.len() >= MAX_BOSS_ABILITY_INSTANCES {
-                break;
-            }
-            next.boss_ability_instances.push(BossAbilityInstance {
-                id: new_id(),
-                type_id: input.type_id.clone(),
-                effect_time: time,
-                target_slot_ids: input.target_slot_ids.clone(),
-                ..Default::default()
-            });
+        let ty = next
+            .boss_ability_types
+            .iter()
+            .find(|t| t.id == input.type_id);
+        let overrides = match ty {
+            Some(ty) => normalize_overrides(&input.overrides, ty),
+            None => input.overrides.clone(),
+        };
+        let (type_hits, type_spacing) = ty
+            .and_then(hit_series)
+            .unwrap_or((1, DEFAULT_HIT_SPACING_SEC));
+        let series = MultiHit {
+            hits: input.hits.unwrap_or(type_hits),
+            hit_spacing_sec: input.hit_spacing_sec.unwrap_or(type_spacing),
         }
+        .clamped();
+        let mut placement = BossAbilityInstance {
+            id: id.clone(),
+            type_id: input.type_id,
+            effect_time: input.effect_time,
+            target_slot_ids: input.target_slot_ids,
+            overrides,
+            ..Default::default()
+        };
+        resize_series(
+            &mut placement,
+            series.hits,
+            series.hit_spacing_sec,
+            next.metadata.fight_duration_sec,
+            new_id,
+        );
+        next.boss_ability_instances.push(placement);
         self.install(next);
         Ok(id)
     }
 
-    /// Patch an instance (unknown id still stamps `updated_at`). The store does not
-    /// clamp `effect_time`; the UI does.
+    /// Patch a placement, found by its id or the id of any of its hits (unknown id
+    /// still stamps `updated_at`). The store does not clamp `effect_time` of a single
+    /// hit; the UI does. A multi-hit placement moves as a whole and is kept so its
+    /// last hit lands by the fight's End.
     pub fn update_boss_ability_instance(&mut self, id: &str, patch: BossInstancePatch) {
         let Some(mut next) = self.working_copy() else {
             return;
         };
-        for i in next
-            .boss_ability_instances
-            .iter_mut()
-            .filter(|i| i.id == id)
-        {
+        let types = next.boss_ability_types.clone();
+        let end = next.metadata.fight_duration_sec;
+        let index = find_hit(&next.boss_ability_instances, id).map(|r| r.instance_index);
+        if let Some(i) = index.and_then(|ix| next.boss_ability_instances.get_mut(ix)) {
             if let Some(type_id) = &patch.type_id {
                 i.type_id = type_id.clone();
             }
             if let Some(effect_time) = patch.effect_time {
-                i.effect_time = effect_time;
+                i.effect_time = if i.series.is_some() {
+                    effect_time.min(end - last_hit_offset(i)).max(0.0)
+                } else {
+                    effect_time
+                };
+            }
+            if let Some(label) = &patch.label {
+                i.label = clip_alias(label);
             }
             if let Some(target_slot_ids) = &patch.target_slot_ids {
                 i.target_slot_ids = target_slot_ids.clone();
+            }
+            if let Some(overrides) = &patch.overrides {
+                i.overrides = overrides.clone();
+            }
+            if !i.overrides.is_empty() {
+                if let Some(ty) = types.iter().find(|t| t.id == i.type_id) {
+                    i.overrides = normalize_overrides(&i.overrides, ty);
+                }
             }
         }
         self.install(next);
     }
 
+    /// Removes a placement, found by its id or the id of any of its hits: a
+    /// multi-hit placement goes with all its hits (unknown id still stamps
+    /// `updated_at`).
     pub fn remove_boss_ability_instance(&mut self, id: &str) {
         let Some(mut next) = self.working_copy() else {
             return;
         };
-        next.boss_ability_instances.retain(|i| i.id != id);
-        let clear_selection = self
-            .selected_instance
-            .as_ref()
-            .is_some_and(|sel| sel.kind == SelectedKind::Boss && sel.id == id);
+        let index = find_hit(&next.boss_ability_instances, id).map(|r| r.instance_index);
+        let clear_selection = index.is_some() && self.selected_boss_index(&next) == index;
+        if let Some(ix) = index {
+            next.boss_ability_instances.remove(ix);
+        }
         self.install(next);
         if clear_selection {
             self.selected_instance = None;
         }
+    }
+
+    /// Changes the hit count and/or spacing of a placement (found by its id or a
+    /// hit's id). Growing adds hits at the spacing, never past the fight's End;
+    /// shrinking drops the last hits; one hit makes the placement plain again. A
+    /// spacing change keeps the hits that have an offset of their own where they are.
+    pub fn update_boss_series(&mut self, id: &str, patch: BossSeriesPatch) {
+        let Some(mut next) = self.working_copy() else {
+            return;
+        };
+        let end = next.metadata.fight_duration_sec;
+        let Some(ix) = find_hit(&next.boss_ability_instances, id).map(|r| r.instance_index) else {
+            return;
+        };
+        let type_spacing = next
+            .boss_ability_types
+            .iter()
+            .find(|t| t.id == next.boss_ability_instances[ix].type_id)
+            .and_then(hit_series)
+            .map_or(DEFAULT_HIT_SPACING_SEC, |(_, spacing)| spacing);
+        let inst = &mut next.boss_ability_instances[ix];
+        let spacing = patch
+            .hit_spacing_sec
+            .map(|s| MultiHit {
+                hits: 1,
+                hit_spacing_sec: s,
+            })
+            .map(|mh| mh.clamped().hit_spacing_sec);
+        if let (Some(spacing), Some(series)) = (spacing, inst.series.as_mut()) {
+            series.hit_spacing_sec = spacing;
+        }
+        if let Some(hits) = patch.hits {
+            resize_series(inst, hits, spacing.unwrap_or(type_spacing), end, new_id);
+        }
+        trim_series_to(inst, end);
+        self.install(next);
+    }
+
+    /// Patches one hit of a multi-hit placement, found by the hit's id (the
+    /// placement's own id is its first hit). An offset is clamped so the hit lands
+    /// between the placement's effect time and the fight's End. Overrides that
+    /// match what the placement already gives the hit are dropped, and so are
+    /// targets equal to the placement's. A plain placement or unknown id is a
+    /// no-op (same `Arc`, no stamp).
+    pub fn update_series_hit(&mut self, hit_id: &str, patch: SeriesHitPatch) {
+        let Some(tl) = self.timeline.as_deref() else {
+            return;
+        };
+        let Some(r) = find_hit(&tl.boss_ability_instances, hit_id) else {
+            return;
+        };
+        if r.instance.series.is_none() {
+            return;
+        }
+        let (ix, h) = (r.instance_index, r.hit_index);
+        let mut next = tl.clone();
+        let end = next.metadata.fight_duration_sec;
+        let placement_type = next
+            .boss_ability_types
+            .iter()
+            .find(|t| t.id == next.boss_ability_instances[ix].type_id)
+            .map(|ty| effective_type(&next.boss_ability_instances[ix], ty).into_owned());
+        let inst = &mut next.boss_ability_instances[ix];
+        let effect_time = inst.effect_time;
+        let placement_targets = inst.target_slot_ids.clone();
+        let Some(hit) = inst.series.as_mut().and_then(|s| s.hits.get_mut(h)) else {
+            return;
+        };
+        if let (Some(offset), true) = (patch.offset_sec, h > 0) {
+            hit.offset_sec = offset
+                .filter(|o| o.is_finite())
+                .map(|o| o.min(end - effect_time).max(0.0));
+        }
+        if let Some(label) = &patch.label {
+            hit.label = clip_alias(label);
+        }
+        if let Some(overrides) = &patch.overrides {
+            hit.overrides = match &placement_type {
+                Some(ty) => normalize_overrides(overrides, ty),
+                None => overrides.clone(),
+            };
+        }
+        if let Some(targets) = &patch.target_slot_ids {
+            hit.target_slot_ids = targets.clone().filter(|t| *t != placement_targets);
+        }
+        self.install(next);
     }
 
     // ── Selection ──
@@ -1178,6 +1439,98 @@ impl TimelineStore {
         }
     }
 
+    /// Adds a copy of `item` at `effect_time`, clamped to where its kind may sit (boss
+    /// placements 0..=End, mitigations -pre-pull..=End), and selects it. The copy keeps
+    /// every field the source was edited to; a multi-hit boss copy keeps all its hits
+    /// (under fresh ids) and is placed so its last hit lands by the End,
+    /// a mitigation copy spawns its gated children like any new cast, and a copied
+    /// child is pasted as a plain cast. `Ok(None)` when nothing was pasted: no
+    /// timeline, or the item's type or slot is not part of it.
+    pub fn paste_clipboard_item(
+        &mut self,
+        item: &ClipboardItem,
+        effect_time: f64,
+    ) -> Result<Option<Pasted>, StoreError> {
+        let Some(tl) = self.timeline.as_deref() else {
+            return Ok(None);
+        };
+        let end = tl.metadata.fight_duration_sec;
+        let pre_pull = tl.metadata.pre_pull_duration_sec.unwrap_or(0.0).max(0.0);
+        match item {
+            ClipboardItem::Boss(src) => {
+                if !tl.boss_ability_types.iter().any(|t| t.id == src.type_id) {
+                    return Ok(None);
+                }
+                let effect_time = effect_time.clamp(0.0, (end - last_hit_offset(src)).max(0.0));
+                let id = self.add_boss_ability_instance(BossInstanceInput {
+                    type_id: src.type_id.clone(),
+                    effect_time,
+                    target_slot_ids: src.target_slot_ids.clone(),
+                    overrides: src.overrides.clone(),
+                    hits: Some(1),
+                    hit_spacing_sec: None,
+                })?;
+                if let Some(mut next) = self.working_copy() {
+                    if let Some(inst) = next.boss_ability_instances.iter_mut().find(|i| i.id == id)
+                    {
+                        inst.no_full_heal_slot_ids = src.no_full_heal_slot_ids.clone();
+                        inst.observed_damage = src.observed_damage.clone();
+                        inst.label = src.label.clone();
+                        // A multi-hit copy keeps all its hits, under fresh ids.
+                        inst.series = src.series.clone().map(|mut series| {
+                            for (i, hit) in series.hits.iter_mut().enumerate() {
+                                hit.id = if i == 0 { id.clone() } else { new_id() };
+                            }
+                            series
+                        });
+                        trim_series_to(inst, end);
+                    }
+                    self.install(next);
+                }
+                self.select_boss_instance(&id);
+                Ok(Some(Pasted {
+                    kind: SelectedKind::Boss,
+                    id,
+                    effect_time,
+                }))
+            }
+            ClipboardItem::Mit(src) => {
+                if get_mit_by_id(&src.type_id).is_none()
+                    || !tl.roster.iter().any(|s| s.id == src.player_slot_id)
+                {
+                    return Ok(None);
+                }
+                let effect_time = effect_time.clamp(-pre_pull, end);
+                let id = self.add_mitigation_instance(MitInstanceInput {
+                    type_id: src.type_id.clone(),
+                    player_slot_id: src.player_slot_id.clone(),
+                    effect_time,
+                    target_slot_ids: src.target_slot_ids.clone(),
+                    charge_row: None,
+                    parent_instance_id: None,
+                    held_duration_seconds: src.held_duration_seconds,
+                })?;
+                if let Some(mut next) = self.working_copy() {
+                    if let Some(inst) = next.mitigation_instances.iter_mut().find(|m| m.id == id) {
+                        inst.charge_row = src.charge_row;
+                        inst.coverage_overrides = src.coverage_overrides.clone();
+                        inst.end_after_seconds = src.end_after_seconds;
+                        inst.only_slot_ids = src.only_slot_ids.clone();
+                        inst.crit = src.crit;
+                        inst.amount = src.amount;
+                    }
+                    self.install(next);
+                }
+                self.select_mit_instance(&id);
+                Ok(Some(Pasted {
+                    kind: SelectedKind::Mit,
+                    id,
+                    effect_time,
+                }))
+            }
+        }
+    }
+
     /// Apply a precomputed batch of effect_time changes (optionally deleting one
     /// instance) with NO parent->child cascade -- the inverse of
     /// `update_mitigation_instance`'s gluing. The Simple view's gated-child
@@ -1248,37 +1601,41 @@ impl TimelineStore {
         }
         let mut next = tl.clone();
         let trimmed_name = clip_name_trimmed(&input.name);
-        // Fallback ordinal: the new phase will sit at position (current length + 1)
-        // after the implicit-Phase-1 seed; first-add inserts both Phase 1 and the
-        // user's phase, so the user's natural ordinal is 2 when length is 0.
-        let fallback = format!("Phase {}", (next.phases.len() + 1).max(2));
-        let incoming = Phase {
-            id: new_id(),
-            start_time: start,
-            name: if trimmed_name.is_empty() {
-                fallback
-            } else {
-                trimmed_name
-            },
-        };
+        let incoming_id = new_id();
         if next.phases.is_empty() {
             next.phases.push(Phase {
                 id: new_id(),
                 start_time: 0.0,
-                name: "Phase 1".to_string(),
+                name: default_phase_name(PhaseKind::Phase, 1),
+                kind: PhaseKind::Phase,
             });
         }
-        next.phases.push(incoming);
+        next.phases.push(Phase {
+            id: incoming_id.clone(),
+            start_time: start,
+            name: trimmed_name.clone(),
+            kind: input.kind,
+        });
         next.phases.sort_by(|a, b| {
             a.start_time
                 .partial_cmp(&b.start_time)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        if trimmed_name.is_empty() {
+            // Fallback name: the new phase's number among phases of its own kind.
+            let labels = phase_labels(&next.phases);
+            for (p, label) in next.phases.iter_mut().zip(labels) {
+                if p.id == incoming_id {
+                    p.name = default_phase_name(p.kind, label.number);
+                }
+            }
+        }
         self.install(next);
         Ok(())
     }
 
-    /// Rename a phase; an empty/whitespace name falls back to `Phase {idx + 1}`.
+    /// Rename a phase; an empty/whitespace name falls back to the default name for
+    /// its kind and its number among phases of that kind.
     /// Unknown id: no-op (same `Arc`, no stamp).
     pub fn rename_phase(&mut self, id: &str, name: &str) {
         let Some(tl) = self.timeline.as_deref() else {
@@ -1289,7 +1646,8 @@ impl TimelineStore {
             return;
         };
         let final_name = if trimmed.is_empty() {
-            format!("Phase {}", idx + 1)
+            let label = phase_labels(&tl.phases)[idx];
+            default_phase_name(label.kind, label.number)
         } else {
             trimmed
         };
@@ -1298,6 +1656,34 @@ impl TimelineStore {
             p.name = final_name.clone();
         }
         self.install(next);
+    }
+
+    /// Switch a phase between a phase and an intermission. A name that is still a
+    /// default one follows the new kind. The first phase must stay a phase (rejected);
+    /// unknown id or no change: `Ok(())`, no-op.
+    pub fn set_phase_kind(&mut self, id: &str, kind: PhaseKind) -> Result<(), StoreError> {
+        let Some(tl) = self.timeline.as_deref() else {
+            return Ok(());
+        };
+        let Some(idx) = tl.phases.iter().position(|p| p.id == id) else {
+            return Ok(());
+        };
+        if tl.phases[idx].kind == kind {
+            return Ok(());
+        }
+        if idx == 0 {
+            return Err(StoreError::PhaseRejected(
+                "The first phase cannot be an intermission.".to_string(),
+            ));
+        }
+        let mut next = tl.clone();
+        next.phases[idx].kind = kind;
+        if is_default_phase_name(&next.phases[idx].name) {
+            let label = phase_labels(&next.phases)[idx];
+            next.phases[idx].name = default_phase_name(kind, label.number);
+        }
+        self.install(next);
+        Ok(())
     }
 
     /// Move a phase boundary strictly between its neighbours. No timeline or
@@ -1363,11 +1749,11 @@ impl TimelineStore {
 /// (time, slot) only when at least one such instance hits, so a toggle on a
 /// non-hitting (time, slot) is a no-op. Reuses the engine's coverage resolution
 /// (raidwide hits everyone; targeted/stack only listed slots).
-fn instances_hitting_slot<'a>(
-    tl: &'a TimelineFile,
+fn instances_hitting_slot(
+    tl: &TimelineFile,
     effect_time: f64,
     slot_id: &str,
-) -> Vec<&'a BossAbilityInstance> {
+) -> Vec<BossAbilityInstance> {
     let Some(slot_idx) = tl.roster.iter().position(|sl| sl.id == slot_id) else {
         return Vec::new();
     };
@@ -1377,7 +1763,7 @@ fn instances_hitting_slot<'a>(
         .iter()
         .map(|t| (t.id.as_str(), t))
         .collect();
-    tl.boss_ability_instances
+    flat_hits(&tl.boss_ability_instances)
         .iter()
         .filter(|inst| {
             if inst.effect_time != effect_time {
@@ -1388,29 +1774,38 @@ fn instances_hitting_slot<'a>(
             };
             hit_lands_on(&resolve_hit(inst, ty, &tl.roster), slot_idx, &tl.roster)
         })
+        .cloned()
         .collect()
 }
 
-/// Write `value` for `slot_id` into every instance in `hitting_ids` (add when true,
-/// remove when false). Other instances are untouched.
+/// Write `value` for `slot_id` into every hit in `hitting_ids` (add when true,
+/// remove when false): a plain placement's own list, or the hit's list in a series.
+/// Other hits are untouched.
 fn apply_chip_flag(
     tl: &mut TimelineFile,
     hitting_ids: &HashSet<String>,
     slot_id: &str,
     value: bool,
 ) {
+    let set = |list: &mut Vec<String>| {
+        let has = list.iter().any(|s| s == slot_id);
+        if value && !has {
+            list.push(slot_id.to_string());
+        } else if !value && has {
+            list.retain(|s| s != slot_id);
+        }
+    };
     for inst in &mut tl.boss_ability_instances {
-        if !hitting_ids.contains(&inst.id) {
-            continue;
-        }
-        let has = inst.no_full_heal_slot_ids.iter().any(|s| s == slot_id);
-        if value == has {
-            continue;
-        }
-        if value {
-            inst.no_full_heal_slot_ids.push(slot_id.to_string());
-        } else {
-            inst.no_full_heal_slot_ids.retain(|s| s != slot_id);
+        match inst.series.as_mut() {
+            Some(series) => {
+                for hit in &mut series.hits {
+                    if hitting_ids.contains(&hit.id) {
+                        set(&mut hit.no_full_heal_slot_ids);
+                    }
+                }
+            }
+            None if hitting_ids.contains(&inst.id) => set(&mut inst.no_full_heal_slot_ids),
+            None => {}
         }
     }
 }
@@ -1630,8 +2025,7 @@ fn auto_spawn_children(
         if child_type.max_charges > 1 {
             let zone_start = parent.effect_time + 2.0;
             let zone_end = parent.effect_time + exec_zone;
-            let hits_in_zone = timeline
-                .boss_ability_instances
+            let hits_in_zone = flat_hits(&timeline.boss_ability_instances)
                 .iter()
                 .filter(|b| b.effect_time >= zone_start && b.effect_time <= zone_end)
                 .count();

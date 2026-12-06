@@ -21,7 +21,9 @@ use super::mit_lane_layout::{
 use crate::{
     app::state::AppState,
     ui::{
-        modal::{modal_header, Modal},
+        buttons::{ButtonKind, ButtonSize},
+        controls::{AppButton, ButtonLook},
+        modal::{form_actions, modal_header, Modal},
         panels::mit_reference_detail::MitReferenceDetail,
         theme::{self, rgb_hex},
     },
@@ -126,5 +128,12 @@ impl Render for MitReferenceModal {
                 "Every mitigation the app models, and the numbers behind it. Read-only.",
             ))
             .child(body(nav, pane))
+            .child(form_actions([AppButton::new(
+                "mit-ref-done",
+                ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)),
+            )
+            .label("Close")
+            .on_click(move |_, _, cx| close(cx))
+            .into_any_element()]))
     }
 }

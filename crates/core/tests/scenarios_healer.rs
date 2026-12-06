@@ -159,6 +159,8 @@ fn run_in(
                 boss_targetable: true,
                 tank_buster: None,
                 description: None,
+                alias: None,
+                multi_hit: None,
             };
             let inst = BossAbilityInstance {
                 id: h.id.into(),

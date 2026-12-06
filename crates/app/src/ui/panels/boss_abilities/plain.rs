@@ -53,23 +53,16 @@ impl PlainLook {
             PlainLook::FormInput => Values {
                 bg: theme::BG_FIELD,
                 border: theme::BORDER_FIELD,
-                font_rem: 0.85,
+                font_rem: 0.78,
                 pad_x: 0.4,
-                pad_y: 0.3,
+                pad_y: 0.0,
             },
-            PlainLook::TypeTextarea => Values {
-                bg: theme::BG_FIELD,
-                border: theme::BORDER_SUBTLE,
-                font_rem: 0.8,
-                pad_x: 0.35,
-                pad_y: 0.25,
-            },
-            PlainLook::FormTextarea => Values {
+            PlainLook::TypeTextarea | PlainLook::FormTextarea => Values {
                 bg: theme::BG_FIELD,
                 border: theme::BORDER_FIELD,
-                font_rem: 0.85,
+                font_rem: 0.78,
                 pad_x: 0.4,
-                pad_y: 0.3,
+                pad_y: 0.25,
             },
         }
     }
@@ -176,6 +169,9 @@ impl Render for PlainInput {
             .flex()
             .items_center()
             .w_full()
+            .when(self.look == PlainLook::FormInput, |d| {
+                d.h(px(theme::CONTROL_HEIGHT_COMPACT))
+            })
             .px(theme::rem(v.pad_x))
             .py(theme::rem(v.pad_y))
             .rounded(px(theme::RADIUS_SM))

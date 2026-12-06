@@ -430,8 +430,8 @@ mod tests {
             [
                 "ast.draw",
                 "ast.the_spire",
-                "ast.the_bole",
                 "ast.the_arrow",
+                "ast.the_bole",
                 "ast.the_ewer",
                 "ast.helios_conjunction",
                 "ast.aspected_benefic",
@@ -485,8 +485,8 @@ mod tests {
             [
                 "ast.draw",
                 "ast.the_spire",
-                "ast.the_bole",
                 "ast.the_arrow",
+                "ast.the_bole",
                 "ast.helios_conjunction",
                 "ast.aspected_benefic"
             ]
@@ -617,8 +617,8 @@ mod tests {
                 &[
                     "ast.draw",
                     "ast.the_spire",
-                    "ast.the_bole",
                     "ast.the_arrow",
+                    "ast.the_bole",
                     "ast.the_ewer",
                     "ast.helios_conjunction",
                     "ast.aspected_benefic",

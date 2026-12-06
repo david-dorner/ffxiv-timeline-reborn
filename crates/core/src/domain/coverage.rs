@@ -9,9 +9,9 @@
 
 use super::tank_buster::hit_target_ids;
 use super::types::{
-    instance_active_duration_seconds, instance_reaches, mit_percent_for, resolve_boss_ability,
-    BossAbilityInstance, BossAbilityType, DamageType, MitAffects, MitigationInstance,
-    MitigationType, PlayerSlot, Roster, TargetPattern,
+    effective_type, instance_active_duration_seconds, instance_reaches, mit_percent_for,
+    resolve_boss_ability, BossAbilityInstance, BossAbilityType, DamageType, MitAffects,
+    MitigationInstance, MitigationType, PlayerSlot, Roster, TargetPattern,
 };
 
 /// A "resolved" hit folds the type defaults + any per-instance overrides into a
@@ -35,7 +35,29 @@ pub fn resolve_hit(
         effect_time: instance.effect_time,
         damage_type: r.damage_type,
         target_pattern: r.target_pattern,
-        target_slot_ids: hit_target_ids(instance, ty, roster),
+        target_slot_ids: hit_target_ids(instance, &effective_type(instance, ty), roster),
+    }
+}
+
+/// The damage each person takes before mitigation: a stack splits the ability's damage
+/// evenly between the players in it (the same count the damage engine divides by),
+/// anything else deals it in full to each target.
+pub fn damage_per_person(
+    instance: &BossAbilityInstance,
+    ty: &BossAbilityType,
+    roster: &[PlayerSlot],
+) -> f64 {
+    let hit = resolve_hit(instance, ty, roster);
+    let damage = resolve_boss_ability(instance, ty).damage;
+    per_person_share(&hit, damage)
+}
+
+/// [`damage_per_person`] for a hit and ability damage already resolved.
+pub fn per_person_share(hit: &ResolvedHit, damage: f64) -> f64 {
+    match hit.target_slot_ids.len() {
+        0 => damage,
+        n if hit.target_pattern == TargetPattern::Stack => damage / n as f64,
+        _ => damage,
     }
 }
 

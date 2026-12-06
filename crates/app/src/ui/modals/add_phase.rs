@@ -1,4 +1,4 @@
-//! The Add Phase modal (start time + name).
+//! The Add Phase modal (kind + start time + name).
 //!
 //! Entry: `cx.new(|cx| AddPhaseModal::new(window, cx))`. The modal host (`app/root.rs`)
 //! creates the view when the modal opens and drops it when `AppState::close_modal` runs,
@@ -8,14 +8,17 @@
 //! handling is switched off.
 
 use ffxiv_timeline_core::{
-    domain::types::MAX_NAME_LEN,
-    logic::timeline_constants::{parse_timecode, seconds_to_timecode},
+    domain::types::{PhaseKind, MAX_NAME_LEN},
+    logic::{
+        phases_panel::default_new_phase_name,
+        timeline_constants::{parse_timecode, seconds_to_timecode},
+    },
     state::timeline_store::PhaseInput,
     util::trim_whitespace,
 };
 use gpui::{
-    div, prelude::*, Context, Entity, Focusable as _, IntoElement, KeyDownEvent, Render,
-    Subscription, Window,
+    div, prelude::*, AnyElement, Context, Entity, Focusable as _, IntoElement, KeyDownEvent,
+    Render, Subscription, Window,
 };
 use gpui_component::input::{InputEvent, InputState};
 
@@ -23,17 +26,19 @@ use super::form_input::{input_state, plain_input, ADD_PHASE_INPUT};
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
         fields::limit_length,
         modal::{form_actions, modal_field, Modal},
         theme::{self, rgb_hex},
+        toggle::Segmented,
     },
 };
 
 pub struct AddPhaseModal {
     start: Entity<InputState>,
     name: Entity<InputState>,
+    kind: PhaseKind,
     default_name: String,
     error: Option<String>,
     focused_start: bool,
@@ -54,23 +59,14 @@ fn check_start(draft: &str, fight_duration_sec: f64) -> Result<f64, String> {
     Ok(start)
 }
 
-/// The default name, `Phase {max(count + 1, 2)}`: the first add creates two phases (implicit
-/// P1 + the user's), so the default starts at "Phase 2".
-fn default_phase_name(phase_count: usize) -> String {
-    format!("Phase {}", (phase_count + 1).max(2))
-}
-
 fn close(cx: &mut gpui::App) {
     AppState::get(cx).update(cx, |s, cx| s.close_modal(cx));
 }
 
 impl AddPhaseModal {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let phase_count = AppState::get(cx)
-            .read(cx)
-            .timeline()
-            .map_or(0, |t| t.phases.len());
-        let default_name = default_phase_name(phase_count);
+        let kind = PhaseKind::Phase;
+        let default_name = Self::default_name_for(kind, cx);
         let start = input_state("", "1:30", window, cx);
         let name = input_state(default_name.clone(), "", window, cx);
         limit_length(&name, MAX_NAME_LEN, cx);
@@ -93,11 +89,58 @@ impl AddPhaseModal {
         Self {
             start,
             name,
+            kind,
             default_name,
             error: None,
             focused_start: false,
             _subs: subs,
         }
+    }
+
+    /// The default name of the next entry of `kind` on the open timeline.
+    fn default_name_for(kind: PhaseKind, cx: &gpui::App) -> String {
+        let phases = AppState::get(cx)
+            .read(cx)
+            .timeline()
+            .map(|t| t.phases.clone())
+            .unwrap_or_default();
+        default_new_phase_name(&phases, kind)
+    }
+
+    /// Switches the kind; a name still equal to the old default follows the new default.
+    fn set_kind(&mut self, kind: PhaseKind, window: &mut Window, cx: &mut Context<Self>) {
+        if kind == self.kind {
+            return;
+        }
+        self.kind = kind;
+        let new_default = Self::default_name_for(kind, cx);
+        if *self.name.read(cx).value() == self.default_name {
+            let value = new_default.clone();
+            self.name
+                .update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        self.default_name = new_default;
+        cx.notify();
+    }
+
+    fn kind_toggles(&self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        Segmented::new(
+            "add-phase-kind",
+            ["Phase", "Intermission"],
+            usize::from(self.kind == PhaseKind::Intermission),
+        )
+        .size(ButtonSize::Regular)
+        .on_select(move |index, window, cx| {
+            let kind = if index == 0 {
+                PhaseKind::Phase
+            } else {
+                PhaseKind::Intermission
+            };
+            this.update(cx, |this, cx| this.set_kind(kind, window, cx))
+                .ok();
+        })
+        .into_any_element()
     }
 
     fn fight_duration(cx: &gpui::App) -> f64 {
@@ -138,6 +181,7 @@ impl AddPhaseModal {
                 store.add_phase(PhaseInput {
                     start_time: start,
                     name,
+                    kind: self.kind,
                 })
             })
         });
@@ -190,9 +234,9 @@ impl Render for AddPhaseModal {
         .on_key_down(cx.listener(escape));
 
         Modal::new("add-phase", 400.0)
-            .title("Add Phase")
-            .escape_closes(false)
+            .title("Add Phase / Intermission")
             .on_close(|_, cx| close(cx))
+            .child(modal_field("Type", self.kind_toggles(cx)))
             .child(modal_field("Start time", start_input))
             .child(modal_field("Name", name_input))
             .children(self.error.clone().map(|message| {
@@ -203,23 +247,23 @@ impl Render for AddPhaseModal {
                     .text_color(rgb_hex(theme::DANGER_TEXT))
                     .child(message)
             }))
-            .child(form_actions(
-                0.75,
-                [
-                    AppButton::new("add-phase-cancel", ButtonLook::Kind(ButtonKind::LinkButton))
-                        .label("Cancel")
-                        .on_click(|_, _, cx| close(cx))
-                        .into_any_element(),
-                    AppButton::new(
-                        "add-phase-confirm",
-                        ButtonLook::Kind(ButtonKind::FormPrimary),
-                    )
-                    .label("Add Phase")
-                    .disabled(!valid)
-                    .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))
-                    .into_any_element(),
-                ],
-            ))
+            .child(form_actions([
+                AppButton::new(
+                    "add-phase-cancel",
+                    ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
+                )
+                .label("Cancel")
+                .on_click(|_, _, cx| close(cx))
+                .into_any_element(),
+                AppButton::new(
+                    "add-phase-confirm",
+                    ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)),
+                )
+                .label("Add")
+                .disabled(!valid)
+                .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))
+                .into_any_element(),
+            ]))
     }
 }
 
@@ -239,13 +283,5 @@ mod tests {
         assert_eq!(check_start("0", 600.0), range);
         assert_eq!(check_start("10:00", 600.0), range);
         assert!(check_start("", 600.0).is_err());
-    }
-
-    #[test]
-    fn default_name_starts_at_phase_two() {
-        assert_eq!(default_phase_name(0), "Phase 2");
-        assert_eq!(default_phase_name(1), "Phase 2");
-        assert_eq!(default_phase_name(2), "Phase 3");
-        assert_eq!(default_phase_name(5), "Phase 6");
     }
 }

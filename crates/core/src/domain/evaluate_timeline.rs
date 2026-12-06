@@ -41,6 +41,7 @@ use super::damage::{
     MitInstanceState, MitTypeLookup, PlayerResults,
 };
 use super::effects::{cast_effects, EffectSpan};
+use super::hit_series::ordered_hits;
 use super::mit_windows::{overwritten_by, precompute_mit_windows, MitWindows};
 pub use super::resources::ResourceLookup;
 use super::resources::{evaluate_resources, resource_conflicts, HandCheck, ResourceEvaluation};
@@ -399,7 +400,10 @@ pub fn evaluate_timeline(
     let death_triggers =
         death_trigger_windows(&usable, lookup_mit_type, &timeline.roster, &windows);
     let (damage_by_time, triggered) = fold_damage_by_time(
-        &timeline.boss_ability_instances,
+        &ordered_hits(
+            &timeline.boss_ability_instances,
+            &timeline.boss_ability_types,
+        ),
         &per_hit,
         &timeline.roster,
         &death_triggers,
@@ -537,6 +541,8 @@ mod tests {
             boss_targetable: true,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         }
     }
 
@@ -668,6 +674,200 @@ mod tests {
                 .unwrap_or(0.0)
         };
         assert!(dmg(&orphan) > dmg(&valid));
+    }
+
+    // ─── multi-hit placements ───────────────────────────────────────────────
+
+    /// One placement of three hits, 4 s apart, the second hitting harder.
+    fn series_placement(type_id: &str) -> BossAbilityInstance {
+        use crate::domain::types::{BossInstanceOverrides, HitSeries, SeriesHit};
+        let hit = |id: &str, base_damage: Option<f64>| SeriesHit {
+            id: id.into(),
+            overrides: BossInstanceOverrides {
+                base_damage,
+                ..Default::default()
+            },
+            ..SeriesHit::default()
+        };
+        BossAbilityInstance {
+            series: Some(HitSeries {
+                hit_spacing_sec: 4.0,
+                hits: vec![hit("h", None), hit("h2", Some(70_000.0)), hit("h3", None)],
+            }),
+            ..bi("h", type_id, 12.0)
+        }
+    }
+
+    #[test]
+    fn a_series_evaluates_exactly_like_its_hits_placed_one_by_one() {
+        use crate::domain::types::BossInstanceOverrides;
+        let types = all_types();
+        let lk = lookup_in!(&types);
+        let hit = raidwide("rw", 30_000.0);
+        let mits = vec![
+            mit("r", "drk.rampart", "s0", 10.0),
+            mit("c", "synth.coat", "s6", 11.0),
+        ];
+        let separate = vec![
+            bi("h", &hit.id, 12.0),
+            BossAbilityInstance {
+                overrides: BossInstanceOverrides {
+                    base_damage: Some(70_000.0),
+                    ..Default::default()
+                },
+                ..bi("h2", &hit.id, 16.0)
+            },
+            bi("h3", &hit.id, 20.0),
+        ];
+        let one = evaluate_timeline(
+            &tl(
+                roster(),
+                mits.clone(),
+                vec![series_placement(&hit.id)],
+                vec![hit.clone()],
+            ),
+            &lk,
+            &no_gauges,
+        );
+        let three = evaluate_timeline(&tl(roster(), mits, separate, vec![hit]), &lk, &no_gauges);
+        assert_eq!(one.per_hit, three.per_hit);
+        assert_eq!(one.damage_by_time, three.damage_by_time);
+        assert_eq!(one.per_instance, three.per_instance);
+        assert_eq!(one.gating_states, three.gating_states);
+        assert_eq!(one.per_hit.len(), 3);
+        let at = |t: f64| {
+            one.damage_by_time
+                .get(t)
+                .and_then(|r| r[1])
+                .map(|r| r.damage_taken_to_hp)
+        };
+        assert!(at(16.0) > at(12.0));
+    }
+
+    #[test]
+    fn a_series_missing_its_target_raises_one_conflict() {
+        let types = all_types();
+        let lk = lookup_in!(&types);
+        let targeted = BossAbilityType {
+            target_pattern: TargetPattern::Targeted,
+            ..raidwide("tb", 30_000.0)
+        };
+        let eval = evaluate_timeline(
+            &tl(
+                roster(),
+                vec![],
+                vec![series_placement(&targeted.id)],
+                vec![targeted],
+            ),
+            &lk,
+            &no_gauges,
+        );
+        let boss: Vec<_> = eval
+            .conflicts
+            .iter()
+            .filter_map(Conflict::boss_instance_id)
+            .collect();
+        assert_eq!(boss, ["h"]);
+    }
+
+    #[test]
+    fn the_third_hit_can_hit_someone_else() {
+        let types = all_types();
+        let lk = lookup_in!(&types);
+        let targeted = BossAbilityType {
+            target_pattern: TargetPattern::Targeted,
+            ..raidwide("tb", 30_000.0)
+        };
+        let mut placement = BossAbilityInstance {
+            target_slot_ids: vec!["s0".into()],
+            ..series_placement(&targeted.id)
+        };
+        placement.series.as_mut().unwrap().hits[2].target_slot_ids = Some(vec!["s6".into()]);
+        let eval = evaluate_timeline(
+            &tl(roster(), vec![], vec![placement], vec![targeted]),
+            &lk,
+            &no_gauges,
+        );
+        assert!(eval.conflicts.is_empty());
+        let lands = |id: &str, slot: usize| eval.per_hit[id][slot].is_some();
+        assert!(lands("h", 0) && !lands("h", 6));
+        assert!(lands("h2", 0) && !lands("h2", 6));
+        assert!(!lands("h3", 0) && lands("h3", 6));
+    }
+
+    #[test]
+    fn a_hit_with_targets_of_its_own_is_checked_on_its_own() {
+        let types = all_types();
+        let lk = lookup_in!(&types);
+        let targeted = BossAbilityType {
+            target_pattern: TargetPattern::Targeted,
+            ..raidwide("tb", 30_000.0)
+        };
+        let conflicts = |placement: BossAbilityInstance| {
+            evaluate_timeline(
+                &tl(roster(), vec![], vec![placement], vec![targeted.clone()]),
+                &lk,
+                &no_gauges,
+            )
+            .conflicts
+            .len()
+        };
+        // The placement has a target, but its second hit picked nobody.
+        let mut one_empty = BossAbilityInstance {
+            target_slot_ids: vec!["s0".into()],
+            ..series_placement(&targeted.id)
+        };
+        one_empty.series.as_mut().unwrap().hits[1].target_slot_ids = Some(vec![]);
+        assert_eq!(conflicts(one_empty), 1);
+        // No target on the placement, but every hit has its own.
+        let mut all_own = series_placement(&targeted.id);
+        for hit in &mut all_own.series.as_mut().unwrap().hits {
+            hit.target_slot_ids = Some(vec!["s6".into()]);
+        }
+        assert_eq!(conflicts(all_own), 0);
+    }
+
+    #[test]
+    fn a_tank_buster_meets_the_tank_shield_before_party_damage_of_its_second() {
+        use crate::domain::types::TankBuster;
+        let shield = MitigationType {
+            id: "drk.shield".into(),
+            name: "Shield".into(),
+            mitigation_per_type: MitPerType::NONE,
+            barrier: Some(Barrier::max_hp_pct(20.0)),
+            ..rampart()
+        };
+        let types = vec![shield];
+        let lk = lookup_in!(&types);
+        let aoe = raidwide("aoe", 20_000.0);
+        let buster = BossAbilityType {
+            target_pattern: TargetPattern::Targeted,
+            tank_buster: Some(TankBuster::DEFAULT),
+            ..raidwide("buster", 60_000.0)
+        };
+        let mits = vec![mit("sh", "drk.shield", "s0", 10.0)];
+        let eval = |instances: Vec<BossAbilityInstance>| {
+            evaluate_timeline(
+                &tl(
+                    roster(),
+                    mits.clone(),
+                    instances,
+                    vec![aoe.clone(), buster.clone()],
+                ),
+                &lk,
+                &no_gauges,
+            )
+        };
+        let aoe_first = eval(vec![bi("a", "aoe", 15.0), bi("b", "buster", 15.0)]);
+        let buster_first = eval(vec![bi("b", "buster", 15.0), bi("a", "aoe", 15.0)]);
+        // The file order does not matter: the buster is walked first either way.
+        assert_eq!(aoe_first.per_hit, buster_first.per_hit);
+        assert_eq!(aoe_first.damage_by_time, buster_first.damage_by_time);
+        let taken = |id: &str| aoe_first.per_hit[id][0].unwrap().damage_taken_to_hp;
+        let full = |id: &str| aoe_first.per_hit[id][1].unwrap().damage_taken_to_hp;
+        // The shield went into the buster; the party damage hit in full.
+        assert!(taken("b") < full("b"));
+        assert_eq!(taken("a"), full("a"));
     }
 
     // ─── gating pass feeds the absorbed-Coat-gates-Grassa rule ──────────────

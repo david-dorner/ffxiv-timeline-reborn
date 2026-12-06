@@ -23,10 +23,15 @@ use std::{
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Task};
 
 use ffxiv_timeline_core::{
-    domain::{evaluate_timeline::TimelineEvaluation, job_hp::JobHpDefaults, types::TimelineFile},
+    domain::{
+        evaluate_timeline::TimelineEvaluation, hit_series::find_hit, job_hp::JobHpDefaults,
+        types::TimelineFile,
+    },
     logic::{
         canvas::slot_of_mit,
         modal_state::{PendingUpdate, UpdateNoticeState},
+        simple_grid::SeriesExpansion,
+        simple_grid_columns::ColumnLayout,
         update_install::DownloadProgress,
         view_state::{
             AppearanceTheme, BossGuidesState, ChipLayoutState, ColumnWidthState,
@@ -43,23 +48,24 @@ use ffxiv_timeline_core::{
         load::{load_app_data, LoadResult},
         storage::{
             default_app_data_dir, load_appearance, read_timeline_file, save_ability_colors,
-            save_appearance, save_declined_update_version, save_image_export_options,
-            save_job_hp_defaults, save_mit_lane_layout, save_share_options,
+            save_app_settings, save_appearance, save_declined_update_version, save_job_hp_defaults,
+            save_mit_lane_layout, save_share_options,
         },
     },
     prefs::{
         ability_colors::{AbilityColorConfig, AbilityColorsStore},
+        app_settings::{AppSetting, AppSettings, AppSettingsStore, ViewFilters},
         appearance::AppearancePreference,
         declined_update::DeclinedUpdate,
-        image_export_options::{ImageExportOptions, ImageExportOptionsStore},
         job_hp_defaults::JobHpDefaultsStore,
         mit_lane_layout::{MitLaneLayout, MitLaneLayoutStore},
         share_options::{ShareOptions, ShareOptionsStore},
     },
     state::{
+        clipboard::{Clipboard, ClipboardItem, PASTE_STEP_SEC},
         evaluation::EvaluationCache,
         history::History,
-        timeline_store::{SelectedInstance, TimelineStore},
+        timeline_store::{SelectedInstance, SelectedKind, TimelineStore},
     },
 };
 
@@ -77,12 +83,15 @@ pub use documents::{DocSource, LeaveAction};
 pub enum ModalKind {
     AddPhase,
     ClearTimeline,
+    /// The question shown before an ability type with placements is deleted.
+    DeleteBossType,
     JobDefaults,
     AbilityColors,
     MitLaneLayout,
     MitReference,
     Share,
-    ImageExport,
+    /// The Preferences page (app settings).
+    AppSettings,
     /// The Keyboard Shortcuts help page.
     HelpShortcuts,
     /// The About help page.
@@ -98,7 +107,7 @@ pub struct EditContext<'a> {
 }
 
 /// Ephemeral per-viewer view state (`logic::view_state`); never persisted.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ViewSettings {
     /// Canvas or Simple Timeline View.
     pub editor_view: EditorViewState,
@@ -118,16 +127,63 @@ pub struct ViewSettings {
     pub chip_layout: ChipLayoutState,
     /// Boss guides.
     pub boss_guides: BossGuidesState,
+    /// The focused phase (id) of the canvas and the Simple grid; `None` shows every phase.
+    pub phase_focus: Option<String>,
+    /// The phase focus of the editor view that is not showing; swapped with
+    /// `phase_focus` on every view switch, so each view keeps its own.
+    pub other_phase_focus: Option<String>,
+    /// Show only mitigation that covers someone besides its caster.
+    pub group_mitigation_only: bool,
+    /// Hide the tank buster rows and lanes.
+    pub hide_tank_busters: bool,
+    /// Show the lead-time badge on Simple chips.
+    pub show_lead_time: bool,
+    /// Simple grid: list every hit of a multi-hit ability as its own row (otherwise only
+    /// the first hit, with its count and interval).
+    pub simple_all_hits: bool,
+    /// Simple grid: multi-hit placements the user opened or closed by hand against
+    /// `simple_all_hits`.
+    pub series_expansion: SeriesExpansion,
+    /// Simple grid: dragged widths and hidden state of the Time, Ability, Type and
+    /// Damage columns.
+    pub simple_columns: ColumnLayout,
+    /// Keep the boss lane pinned under the ruler while the canvas scrolls.
+    pub pin_boss_lane: bool,
 }
 
-/// The five auto-saved preference files.
+impl Default for ViewSettings {
+    fn default() -> Self {
+        Self {
+            editor_view: EditorViewState::default(),
+            zoom: ZoomState::default(),
+            lanes: ViewState::default(),
+            row_size: RowSizeState::default(),
+            column_width: ColumnWidthState::default(),
+            simple_icon_size: SimpleIconSizeState::default(),
+            coverage_markers: CoverageMarkersState::default(),
+            chip_layout: ChipLayoutState::default(),
+            boss_guides: BossGuidesState::default(),
+            phase_focus: None,
+            other_phase_focus: None,
+            group_mitigation_only: false,
+            hide_tank_busters: false,
+            show_lead_time: true,
+            simple_all_hits: false,
+            series_expansion: SeriesExpansion::default(),
+            simple_columns: ColumnLayout::default(),
+            pin_boss_lane: true,
+        }
+    }
+}
+
+/// The six auto-saved preference files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Pref {
     JobHpDefaults,
     AbilityColors,
     MitLaneLayout,
     ShareOptions,
-    ImageExportOptions,
+    AppSettings,
 }
 
 /// Themes the app for `preference`, resolving "System" against the operating system's
@@ -165,7 +221,7 @@ pub struct AppState {
     ability_colors: AbilityColorsStore,
     mit_lane_layout: MitLaneLayoutStore,
     share_options: ShareOptionsStore,
-    image_export_options: ImageExportOptionsStore,
+    app_settings: AppSettingsStore,
     appearance: AppearancePreference,
     declined_update: DeclinedUpdate,
     // ── ephemeral ───────────────────────────────────────────────────────────
@@ -177,6 +233,8 @@ pub struct AppState {
     /// Grows with every `select_boss_instance` (re-selecting the same boss still counts),
     /// so the Simple grid re-fires its scroll + flash.
     boss_selection_serial: u64,
+    /// The copied placement (in memory only, not the OS clipboard).
+    clipboard: Option<Clipboard>,
     // ── load_app_data / auto-save ─────────────────────────────────────────────────
     app_data_dir: Option<PathBuf>,
     loaded: bool,
@@ -212,7 +270,7 @@ impl AppState {
             ability_colors: AbilityColorsStore::default(),
             mit_lane_layout: MitLaneLayoutStore::default(),
             share_options: ShareOptionsStore::default(),
-            image_export_options: ImageExportOptionsStore::default(),
+            app_settings: AppSettingsStore::default(),
             appearance,
             declined_update: DeclinedUpdate::default(),
             view: ViewSettings::default(),
@@ -221,6 +279,7 @@ impl AppState {
             popover_pickers: HashSet::new(),
             mit_jump: None,
             boss_selection_serial: 0,
+            clipboard: None,
             app_data_dir: data_dir,
             loaded: false,
             save_status: AutoSaveStatus::default(),
@@ -267,7 +326,9 @@ impl AppState {
             self.ability_colors = r.ability_colors;
             self.mit_lane_layout = r.mit_lane_layout;
             self.share_options = r.share_options;
-            self.image_export_options = r.image_export_options;
+            self.app_settings = r.app_settings;
+            self.view.simple_columns = self.app_settings.options.simple_columns.clone();
+            self.load_view_filters();
             let mut notices = r.library_notices;
             if let Some(e) = &r.error {
                 notices.push(format!(
@@ -427,6 +488,83 @@ impl AppState {
         self.mit_jump.as_ref()
     }
 
+    /// True when Paste has something to paste.
+    pub fn has_clipboard(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
+    /// Edit > Copy / Ctrl+C: remembers the selected placement. Returns whether there was one.
+    pub fn copy_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(sel) = self.store.selected_instance().cloned() else {
+            return false;
+        };
+        let Some(tl) = self.store.timeline() else {
+            return false;
+        };
+        let item = match sel.kind {
+            SelectedKind::Boss => find_hit(&tl.boss_ability_instances, &sel.id)
+                .map(|hit| ClipboardItem::Boss(hit.instance.clone())),
+            SelectedKind::Mit => tl
+                .mitigation_instances
+                .iter()
+                .find(|m| m.id == sel.id)
+                .cloned()
+                .map(ClipboardItem::Mit),
+        };
+        let Some(item) = item else {
+            return false;
+        };
+        self.clipboard = Some(Clipboard::new(item));
+        cx.notify();
+        true
+    }
+
+    /// Edit > Cut / Ctrl+X: copy, then remove the selected placement as one undo step.
+    pub fn cut_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.store.selected_instance().cloned() else {
+            return;
+        };
+        if !self.copy_selected(cx) {
+            return;
+        }
+        match sel.kind {
+            SelectedKind::Boss => {
+                self.edit(cx, |store, _| store.remove_boss_ability_instance(&sel.id))
+            }
+            SelectedKind::Mit => {
+                self.edit(cx, |store, _| store.remove_mitigation_instance(&sel.id))
+            }
+        }
+    }
+
+    /// Edit > Paste / Ctrl+V: adds the copied placement one step after the source, or
+    /// after the previous paste, and selects it. A refused paste (instance cap) does nothing.
+    pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = self.clipboard.clone() else {
+            return;
+        };
+        let Some(tl) = self.store.timeline() else {
+            return;
+        };
+        // A cast pasted inside its own cooldown moves to the first legal time.
+        let Some(time) = clip.paste_time(tl, &self.evaluation().per_instance) else {
+            return;
+        };
+        let pasted = self
+            .edit(cx, |store, _| store.paste_clipboard_item(&clip.item, time))
+            .ok()
+            .flatten();
+        if let Some(p) = pasted {
+            if let Some(c) = &mut self.clipboard {
+                c.next_time = p.effect_time + PASTE_STEP_SEC;
+            }
+            if p.kind == SelectedKind::Boss {
+                self.boss_selection_serial += 1;
+            }
+            cx.notify();
+        }
+    }
+
     /// Clears the selection.
     pub fn deselect_instance(&mut self, cx: &mut Context<Self>) {
         self.store.deselect_instance();
@@ -579,8 +717,8 @@ impl AppState {
         self.share_options.options
     }
 
-    pub fn image_export_options(&self) -> ImageExportOptions {
-        self.image_export_options.options
+    pub fn app_settings(&self) -> AppSettings {
+        self.app_settings.options.clone()
     }
 
     /// Mutates the Job HP defaults (`set_job_hp`, `set_all`). Every call counts as a
@@ -632,14 +770,14 @@ impl AppState {
         r
     }
 
-    /// Mutates the Image export options (`set_option`, `set_all`).
-    pub fn update_image_export_options<R>(
+    /// Mutates the App settings (`set_option`, `set_all`).
+    pub fn update_app_settings<R>(
         &mut self,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&mut ImageExportOptionsStore) -> R,
+        f: impl FnOnce(&mut AppSettingsStore) -> R,
     ) -> R {
-        let r = f(&mut self.image_export_options);
-        self.arm_pref_save(Pref::ImageExportOptions, cx);
+        let r = f(&mut self.app_settings);
+        self.arm_pref_save(Pref::AppSettings, cx);
         cx.notify();
         r
     }
@@ -709,9 +847,9 @@ impl AppState {
                 PREFERENCE_LABELS.share_options,
                 save_share_options(dir, &self.share_options.options),
             ),
-            Pref::ImageExportOptions => (
-                PREFERENCE_LABELS.image_export_options,
-                save_image_export_options(dir, &self.image_export_options.options),
+            Pref::AppSettings => (
+                PREFERENCE_LABELS.app_settings,
+                save_app_settings(dir, &self.app_settings.options),
             ),
         };
         if let Err(e) = result {
@@ -726,15 +864,67 @@ impl AppState {
     }
 
     /// Mutates the view state (zoom, lanes, sizes, chip layout, ...) and notifies.
-    /// Not persisted.
+    /// Only the per-view filters and the Simple column widths are persisted.
     pub fn update_view<R>(
         &mut self,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut ViewSettings) -> R,
     ) -> R {
+        let prev = self.view.editor_view.view;
         let r = f(&mut self.view);
+        self.sync_view_filters(prev, cx);
+        if let Some(t) = self.store.timeline() {
+            let roster = &t.roster;
+            self.view
+                .simple_columns
+                .retain_slots(|id| roster.iter().any(|s| s.id == id));
+        }
+        // The Simple column widths outlive the session.
+        if self.view.simple_columns != self.app_settings.options.simple_columns {
+            self.app_settings.options.simple_columns = self.view.simple_columns.clone();
+            self.arm_pref_save(Pref::AppSettings, cx);
+        }
         cx.notify();
         r
+    }
+
+    /// Puts the saved filters of the showing editor view into the live view settings.
+    fn load_view_filters(&mut self) {
+        let o = &self.app_settings.options;
+        let f = match self.view.editor_view.view {
+            EditorView::Canvas => o.canvas_filters,
+            EditorView::Simple => o.simple_filters,
+        };
+        self.view.group_mitigation_only = f.group_mitigation_only;
+        self.view.hide_tank_busters = f.hide_tank_busters;
+    }
+
+    /// Canvas and Simple each keep their own filters. After a switch of the editor
+    /// view the incoming view's filters and phase focus replace the live ones;
+    /// otherwise a change of the live filters is saved to the showing view's slot.
+    fn sync_view_filters(&mut self, prev: EditorView, cx: &mut Context<Self>) {
+        let now = self.view.editor_view.view;
+        if now != prev {
+            std::mem::swap(&mut self.view.phase_focus, &mut self.view.other_phase_focus);
+            self.load_view_filters();
+            return;
+        }
+        let live = ViewFilters {
+            group_mitigation_only: self.view.group_mitigation_only,
+            hide_tank_busters: self.view.hide_tank_busters,
+        };
+        let o = &self.app_settings.options;
+        let saved = match now {
+            EditorView::Canvas => o.canvas_filters,
+            EditorView::Simple => o.simple_filters,
+        };
+        if live != saved {
+            let setting = match now {
+                EditorView::Canvas => AppSetting::CanvasFilters(live),
+                EditorView::Simple => AppSetting::SimpleFilters(live),
+            };
+            self.update_app_settings(cx, |s| s.set_option(setting));
+        }
     }
 
     // ── modals ────────────────────────────────────────────────────────────
@@ -762,13 +952,10 @@ impl AppState {
         }
     }
 
-    /// The Image export rasters the live Simple grid, so switch
-    /// to that view, then open the dialog.
+    /// The image export rasters the live Simple grid and its buttons are in the Simple
+    /// toolbar, so switch to that view.
     pub fn open_image_export(&mut self, cx: &mut Context<Self>) {
-        self.view
-            .editor_view
-            .set_view(ffxiv_timeline_core::logic::view_state::EditorView::Simple);
-        self.open_modal(ModalKind::ImageExport, cx);
+        self.update_view(cx, |v| v.editor_view.set_view(EditorView::Simple));
     }
 
     // ── popover-mode TargetPicker flag ────────────────────────────────────

@@ -12,8 +12,8 @@
 //! `AppState::open_modal` runs and dropped when it closes (see `ui/modals`).
 
 use gpui::{
-    div, prelude::*, px, AnyElement, AnyView, Context, Entity, IntoElement, Render, SharedString,
-    Subscription, Window,
+    div, prelude::*, px, AnyElement, AnyView, App, Context, Entity, IntoElement, Render,
+    SharedString, Subscription, Window,
 };
 
 use ffxiv_timeline_core::domain::types::MAX_NAME_LEN;
@@ -30,15 +30,16 @@ use crate::ui::{
     self,
     controls::{AppButton, ButtonLook},
     export_menu::ExportMenu,
-    fields::{DraftEvent, FieldLook, TextField},
+    fields::{is_text_editing, run_after_commit, DraftEvent, FieldLook, TextField},
     icons::IconName,
     menubar::MenuBar,
     modals::{
         ability_colors::AbilityColorsModal,
         add_phase::AddPhaseModal,
+        app_settings::AppSettingsModal,
         clear_timeline::ClearTimelineModal,
+        delete_boss_type::DeleteBossTypeModal,
         help::{HelpModal, HelpPage},
-        image_export::ImageExportModal,
         job_defaults::JobDefaultsModal,
         mit_lane_layout::MitLaneLayoutModal,
         mit_reference::MitReferenceModal,
@@ -80,6 +81,20 @@ pub struct AppRoot {
     _subs: Vec<Subscription>,
 }
 
+/// Whether the window may close now: an external file with unsaved changes asks first,
+/// otherwise the pending saves are flushed.
+fn close_allowed(state: &Entity<AppState>, cx: &mut App) -> bool {
+    if state.read(cx).has_unsaved_changes() {
+        state.update(cx, |s, cx| {
+            s.set_pending_leave(Some(LeaveAction::Exit));
+            s.open_modal(ModalKind::UnsavedChanges, cx);
+        });
+        return false;
+    }
+    state.update(cx, |s, _| s.flush_pending_saves());
+    true
+}
+
 impl AppRoot {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = AppState::get(cx);
@@ -89,16 +104,19 @@ impl AppRoot {
         // The pending save is flushed when the window closes; an external file with
         // unsaved changes asks first.
         let flush_state = state.clone();
-        window.on_window_should_close(cx, move |_, cx| {
-            if flush_state.read(cx).has_unsaved_changes() {
-                flush_state.update(cx, |s, cx| {
-                    s.set_pending_leave(Some(LeaveAction::Exit));
-                    s.open_modal(ModalKind::UnsavedChanges, cx);
+        window.on_window_should_close(cx, move |window, cx| {
+            // A focused field commits its draft first; the close request is then
+            // judged once the commit has landed.
+            if is_text_editing(window) {
+                let state = flush_state.clone();
+                run_after_commit(window, cx, move |window, cx| {
+                    if close_allowed(&state, cx) {
+                        window.remove_window();
+                    }
                 });
                 return false;
             }
-            flush_state.update(cx, |s, _| s.flush_pending_saves());
-            true
+            close_allowed(&flush_state, cx)
         });
         let sub = cx.observe(&state, |_, _, cx| cx.notify());
         // "System" appearance follows the operating system while the app runs.
@@ -127,9 +145,7 @@ impl AppRoot {
             .map(|t| t.metadata.name.clone())
             .unwrap_or_default();
         let fight_name = cx.new(|cx| {
-            TextField::new_text(name, FieldLook::FightName, window, cx)
-                .ignore_escape()
-                .max_length(MAX_NAME_LEN, cx)
+            TextField::new_text(name, FieldLook::FightName, window, cx).max_length(MAX_NAME_LEN, cx)
         });
         let state = self.state.clone();
         let commit_sub = cx.subscribe(&fight_name, move |_, _, event: &DraftEvent<String>, cx| {
@@ -163,12 +179,13 @@ impl AppRoot {
         match kind {
             ModalKind::AddPhase => cx.new(|cx| AddPhaseModal::new(window, cx)).into(),
             ModalKind::ClearTimeline => cx.new(|cx| ClearTimelineModal::new(window, cx)).into(),
+            ModalKind::DeleteBossType => cx.new(|cx| DeleteBossTypeModal::new(window, cx)).into(),
             ModalKind::JobDefaults => cx.new(|cx| JobDefaultsModal::new(window, cx)).into(),
             ModalKind::AbilityColors => cx.new(|cx| AbilityColorsModal::new(window, cx)).into(),
             ModalKind::MitLaneLayout => cx.new(|cx| MitLaneLayoutModal::new(window, cx)).into(),
             ModalKind::MitReference => cx.new(|cx| MitReferenceModal::new(window, cx)).into(),
             ModalKind::Share => cx.new(|cx| ShareModal::new(window, cx)).into(),
-            ModalKind::ImageExport => cx.new(|cx| ImageExportModal::new(window, cx)).into(),
+            ModalKind::AppSettings => cx.new(|cx| AppSettingsModal::new(window, cx)).into(),
             ModalKind::HelpShortcuts => cx
                 .new(|cx| HelpModal::new(HelpPage::Shortcuts, window, cx))
                 .into(),
@@ -187,6 +204,7 @@ impl AppRoot {
                 ModalKind::JobDefaults
                     | ModalKind::AbilityColors
                     | ModalKind::MitLaneLayout
+                    | ModalKind::AppSettings
                     | ModalKind::MitReference
                     | ModalKind::HelpShortcuts
                     | ModalKind::HelpAbout

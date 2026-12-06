@@ -1,10 +1,11 @@
-//! Upgrade of a version-2 timeline file to version 3, on the parsed JSON.
+//! Upgrades of older timeline files to the current version, on the parsed JSON:
+//! version 2 to 3, then version 3 to 4, then version 4 to 5.
 //!
-//! The function is pure and library-free: it knows the ids of the few library
+//! The version-2 step is pure and library-free: it knows the ids of the few library
 //! entries whose shape changed and nothing else. It works on untyped JSON and
 //! tolerates malformed elements (it skips whatever it cannot read; validation
-//! reports them afterwards). Boss-timeline files hold no mitigation instances and
-//! need no upgrade.
+//! reports them afterwards). Boss-timeline files hold no mitigation instances, so
+//! they only get their version bumped by the later steps.
 
 use std::collections::{HashMap, HashSet};
 
@@ -107,8 +108,28 @@ pub fn upgrade_v2_to_v3(file: &mut Value) -> UpgradeSummary {
     if let Some(Value::Array(instances)) = root.get_mut("mitigation_instances") {
         upgrade_instances(instances, pre_pull, &mut summary);
     }
-    root.insert("schema_version".to_string(), json!(TIMELINE_SCHEMA_VERSION));
+    root.insert("schema_version".to_string(), json!(3));
     summary
+}
+
+/// Upgrades a parsed version-3 timeline or boss-timeline file in place and sets its
+/// version to 4. Version 4 only added optional keys (a boss ability's `alias` and
+/// `multi_hit`, a placement's `overrides`, a phase's `kind`) whose absence means what
+/// version 3 meant, so nothing else changes.
+pub fn upgrade_v3_to_v4(file: &mut Value) {
+    if let Some(root) = file.as_object_mut() {
+        root.insert("schema_version".to_string(), json!(4));
+    }
+}
+
+/// Upgrades a parsed version-4 timeline or boss-timeline file in place and sets its
+/// version to 5. Version 5 only added optional keys (a placement's `label` and
+/// `series` of hits). Separate placements of a version-4 file stay separate: nothing
+/// tells which of them were meant as one series.
+pub fn upgrade_v4_to_v5(file: &mut Value) {
+    if let Some(root) = file.as_object_mut() {
+        root.insert("schema_version".to_string(), json!(5));
+    }
 }
 
 fn str_of<'a>(o: &'a Map<String, Value>, key: &str) -> Option<&'a str> {

@@ -59,7 +59,7 @@ pub const PREFERENCE_LABELS: PreferenceLabels = PreferenceLabels {
     ability_colors: "Ability colors",
     mit_lane_layout: "Mit lane layout",
     share_options: "Share options",
-    image_export_options: "Image export options",
+    app_settings: "App settings",
 };
 
 pub struct PreferenceLabels {
@@ -67,7 +67,7 @@ pub struct PreferenceLabels {
     pub ability_colors: &'static str,
     pub mit_lane_layout: &'static str,
     pub share_options: &'static str,
-    pub image_export_options: &'static str,
+    pub app_settings: &'static str,
 }
 
 /// Auto-save status: when the last successful save finished and the last

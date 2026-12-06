@@ -297,6 +297,8 @@ fn hit_on(
         boss_targetable: true,
         tank_buster: None,
         description: None,
+        alias: None,
+        multi_hit: None,
     };
     let hit = BossAbilityInstance {
         id: format!("hit-{t}"),
@@ -305,6 +307,9 @@ fn hit_on(
         target_slot_ids: slots.iter().map(|s| format!("s{s}")).collect(),
         no_full_heal_slot_ids: vec![],
         observed_damage: vec![],
+        overrides: Default::default(),
+        label: None,
+        series: None,
     };
     let mut states = HashMap::new();
     compute_damage_timeline(

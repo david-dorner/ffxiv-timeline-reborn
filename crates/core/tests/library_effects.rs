@@ -123,6 +123,8 @@ fn timeline(
             boss_targetable: true,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         });
         instances.push(BossAbilityInstance {
             id,

@@ -140,6 +140,8 @@ fn evaluate(mits: Vec<MitigationInstance>, hits: &[Hit<'_>]) -> TimelineEvaluati
                 boss_targetable: true,
                 tank_buster: None,
                 description: None,
+                alias: None,
+                multi_hit: None,
             };
             let inst = BossAbilityInstance {
                 id: id.into(),
@@ -409,6 +411,8 @@ fn a_blocked_instance_s_window_does_not_trigger() {
         boss_targetable: true,
         tank_buster: None,
         description: None,
+        alias: None,
+        multi_hit: None,
     };
     let timeline = TimelineFile {
         schema_version: TIMELINE_SCHEMA_VERSION,

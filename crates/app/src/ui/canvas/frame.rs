@@ -14,7 +14,7 @@
 //!   not create elements outside it (a 30 min fight at 80 px/s is 144 000 px wide).
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
     time::{Duration, Instant},
@@ -26,6 +26,7 @@ use gpui::{
 };
 
 use ffxiv_timeline_core::logic::{
+    boss_lane::pinned_offset,
     canvas::tick_spacing_px,
     timeline_constants::{snap_x_to_second, LANE_LABEL_WIDTH_PX},
     view_state::ChipPosition,
@@ -39,8 +40,11 @@ pub struct CanvasFrame {
     pub px_per_sec: f64,
     /// Time at a track's left edge: `0`, or `-pre_pull_duration_sec`.
     pub start_sec: f64,
-    /// Fight End (the right edge of every track).
+    /// The right edge of every track: Fight End, or the focused phase's end.
     pub lane_duration_sec: f64,
+    /// The true Fight End; bars and drags clamp to it even when a focused phase
+    /// shows only part of the fight.
+    pub fight_end_sec: f64,
     /// `(lane_duration_sec - start_sec) * px_per_sec`.
     pub lane_width_px: f64,
     /// Width of the scrolled content: label region + track.
@@ -61,9 +65,16 @@ pub struct CanvasFrame {
     pub scroll: ScrollHandle,
     /// `show boss guides` toggle.
     pub boss_guides: bool,
+    /// Effect times of every hit of the selected boss placement; their guides are highlighted.
+    pub selected_hit_times: Rc<Vec<f64>>,
     /// Running programmatic smooth scroll, shared by
     /// every clone of the frame; `TimelineCanvas::render` advances it.
     pub scroll_anim: Rc<RefCell<Option<ScrollAnim>>>,
+    /// Window bounds of the open placement picker (`None` when closed).
+    pub picker_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Height at the top of the viewport that the pinned ruler and boss lane cover once the
+    /// boss lane has pinned (the boss lane sets it while it renders).
+    pub pinned_top: Rc<Cell<f32>>,
 }
 
 /// A programmatic smooth scroll: ease-in-out from `from` to `to` (scroll offsets, `<= 0`).
@@ -119,11 +130,24 @@ pub fn scroll_nearest(scroll: f32, port: f32, top: f32, bottom: f32) -> f32 {
 
 impl gpui::Global for CanvasFrame {}
 
+/// Whether a pill `room` px wide, placed `start` px right of a ghost at track x `x`, would run
+/// past the visible end of the track (it then goes left of the ghost instead).
+pub fn pill_flips(x: f32, start: f32, room: f32, visible_end: f32) -> bool {
+    x + start + room > visible_end
+}
+
 /// Pixels of margin around the viewport in which rows still create elements, so a fast
 /// scroll or a wide label never pops in late.
 pub const CULL_MARGIN_PX: f32 = 240.0;
 
 impl CanvasFrame {
+    /// Whether a boss-hit guide at `effect_time` belongs to the selected placement.
+    pub fn is_selected_hit(&self, effect_time: f64) -> bool {
+        self.selected_hit_times
+            .iter()
+            .any(|t| (t - effect_time).abs() < 1e-6)
+    }
+
     /// The frame of the canvas that is rendering. Panics only if no `TimelineCanvas` ever
     /// rendered (programmer error: rows are only built inside the canvas).
     pub fn get(cx: &App) -> CanvasFrame {
@@ -169,14 +193,29 @@ impl CanvasFrame {
 
     /// Smoothly scroll a zero-width marker at track x `x` spanning the content rows
     /// `[top, bottom]` into view: centred horizontally, nearest edge vertically (content
-    /// coordinates: `y` counts from the top of the scrolled content). The scroll goes through
-    /// the shared animation.
+    /// coordinates: `y` counts from the top of the scrolled content), below the pinned ruler
+    /// and boss lane. The scroll goes through the shared animation.
     pub fn scroll_marker_into_view(&self, window: &mut Window, x: f32, top: f32, bottom: f32) {
-        // The scroll box clamps the target to its range when it lays out.
-        let target_x = (self.label_region_px + x - f32::from(self.viewport.width) / 2.0).max(0.0);
-        let target_y =
-            scroll_nearest(self.scroll_y, f32::from(self.viewport.height), top, bottom).max(0.0);
-        self.scroll_smooth_to(window, target_x, target_y);
+        let inset = self.pinned_top.get();
+        let target_y = (scroll_nearest(
+            self.scroll_y + inset,
+            f32::from(self.viewport.height) - inset,
+            top,
+            bottom,
+        ) - inset)
+            .max(0.0);
+        self.scroll_smooth_to(window, self.centred_scroll_x(x), target_y);
+    }
+
+    /// Smoothly scroll sideways only, centring track x `x`.
+    pub fn scroll_x_into_view(&self, window: &mut Window, x: f32) {
+        self.scroll_smooth_to(window, self.centred_scroll_x(x), self.scroll_y);
+    }
+
+    /// The scroll left that centres track x `x` (the scroll box clamps it to its range when
+    /// it lays out).
+    fn centred_scroll_x(&self, x: f32) -> f32 {
+        (self.label_region_px + x - f32::from(self.viewport.width) / 2.0).max(0.0)
     }
 
     /// A window point in content coordinates (`x` counts from the left edge of the scrolled
@@ -221,7 +260,7 @@ impl CanvasFrame {
 // ─── Sticky layers ───────────────────────────────────────────────────────────
 
 /// Which scroll offsets a [`StickyLayer`] cancels (pinned at 0 on the chosen axes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sticky {
     /// Scrolls with the content; only painted above everything else (a popover).
     None,
@@ -231,6 +270,10 @@ pub enum Sticky {
     Y,
     /// Pinned on both axes.
     XY,
+    /// Scrolls up with the content for its first `after` px, then stays put; nothing of it
+    /// paints above `clip_top` px from the top of the viewport (the pinned ruler sits there).
+    /// `x` also pins it to the left edge.
+    YAfter { after: f32, clip_top: f32, x: bool },
 }
 
 /// An element that keeps its place in the layout but is painted later than everything
@@ -290,16 +333,33 @@ impl Element for StickyLayer {
     ) {
         if let Some(child) = self.child.take() {
             let mut offset = window.element_offset();
+            let mut mask = window.content_mask();
             if self.sticky != Sticky::None {
-                let scroll = cx.global::<CanvasFrame>().scroll.offset();
-                if matches!(self.sticky, Sticky::X | Sticky::XY) {
+                let frame = cx.global::<CanvasFrame>();
+                let scroll = frame.scroll.offset();
+                if matches!(
+                    self.sticky,
+                    Sticky::X | Sticky::XY | Sticky::YAfter { x: true, .. }
+                ) {
                     offset.x -= scroll.x.min(px(0.0));
                 }
                 if matches!(self.sticky, Sticky::Y | Sticky::XY) {
                     offset.y -= scroll.y.min(px(0.0));
                 }
+                if let Sticky::YAfter {
+                    after, clip_top, ..
+                } = self.sticky
+                {
+                    let scrolled = f64::from(-scroll.y.min(px(0.0)));
+                    offset.y += px(pinned_offset(scrolled, f64::from(after)) as f32);
+                    let b = mask.bounds;
+                    let top = b.top().max(frame.viewport_origin.y + px(clip_top));
+                    mask.bounds = Bounds::from_corners(
+                        point(b.left(), top),
+                        point(b.right(), b.bottom().max(top)),
+                    );
+                }
             }
-            let mask = window.content_mask();
             window.defer_draw(child, offset, self.priority, Some(mask));
         }
     }
@@ -369,6 +429,13 @@ pub fn gridlines(frame: &CanvasFrame) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pill_flips_only_when_it_would_cross_the_visible_end() {
+        assert!(!pill_flips(100.0, 20.0, 50.0, 200.0));
+        assert!(!pill_flips(100.0, 20.0, 80.0, 200.0));
+        assert!(pill_flips(100.0, 20.0, 81.0, 200.0));
+    }
 
     #[test]
     fn label_region_matches_the_zoom_floor_rule() {

@@ -29,6 +29,10 @@ pub struct MenuFlags {
     pub can_go_home: bool,
     pub can_undo: bool,
     pub can_redo: bool,
+    /// A placement is selected: Cut and Copy have something to take.
+    pub has_selection: bool,
+    /// Something was copied: Paste has something to add.
+    pub has_clipboard: bool,
     /// `metadata.pre_pull_duration_sec` is set and positive.
     pub has_pre_pull: bool,
     /// An update is deferred: the right slot shows the "Update available" button.
@@ -45,6 +49,8 @@ impl MenuFlags {
             can_go_home: timeline.is_some() || state.wizard_open(),
             can_undo: state.can_undo(),
             can_redo: state.can_redo(),
+            has_selection: state.selected_instance().is_some(),
+            has_clipboard: state.has_clipboard(),
             has_pre_pull: timeline
                 .as_ref()
                 .is_some_and(|t| t.metadata.pre_pull_duration_sec.unwrap_or(0.0) > 0.0),
@@ -68,11 +74,15 @@ pub fn build_menus(f: MenuFlags) -> Vec<Menu> {
             vec![
                 MenuEntry::item("Home", file_ops::go_home).disabled(!f.can_go_home),
                 MenuEntry::separator(),
-                MenuEntry::item("New Timeline…", file_ops::new_timeline),
-                MenuEntry::item("Open File…", file_ops::open_timeline),
+                MenuEntry::item("New Timeline…", file_ops::new_timeline).shortcut("Ctrl+N"),
+                MenuEntry::item("Open File…", file_ops::open_timeline).shortcut("Ctrl+O"),
                 MenuEntry::separator(),
-                MenuEntry::item("Save", file_ops::save_timeline).disabled(no_timeline),
-                MenuEntry::item("Save As…", file_ops::save_timeline_as).disabled(no_timeline),
+                MenuEntry::item("Save", file_ops::save_timeline)
+                    .shortcut("Ctrl+S")
+                    .disabled(no_timeline),
+                MenuEntry::item("Save As…", file_ops::save_timeline_as)
+                    .shortcut("Ctrl+Shift+S")
+                    .disabled(no_timeline),
                 MenuEntry::separator(),
                 MenuEntry::item("Exit", file_ops::exit_app),
             ],
@@ -85,13 +95,33 @@ pub fn build_menus(f: MenuFlags) -> Vec<Menu> {
                         s.undo(cx);
                     });
                 })
+                .shortcut("Ctrl+Z")
                 .disabled(!f.can_undo),
                 MenuEntry::item("Redo", |_, cx| {
                     AppState::get(cx).update(cx, |s, cx| {
                         s.redo(cx);
                     });
                 })
+                .shortcut("Ctrl+Y")
                 .disabled(!f.can_redo),
+                MenuEntry::separator(),
+                MenuEntry::item("Cut", |_, cx| {
+                    AppState::get(cx).update(cx, |s, cx| s.cut_selected(cx));
+                })
+                .shortcut("Ctrl+X")
+                .disabled(!f.has_selection),
+                MenuEntry::item("Copy", |_, cx| {
+                    AppState::get(cx).update(cx, |s, cx| {
+                        s.copy_selected(cx);
+                    });
+                })
+                .shortcut("Ctrl+C")
+                .disabled(!f.has_selection),
+                MenuEntry::item("Paste", |_, cx| {
+                    AppState::get(cx).update(cx, |s, cx| s.paste_clipboard(cx));
+                })
+                .shortcut("Ctrl+V")
+                .disabled(!f.has_clipboard),
                 MenuEntry::separator(),
                 MenuEntry::item("Add Phase", open_modal(ModalKind::AddPhase)).disabled(no_timeline),
                 // Menu = discovery; daily use is the Start field on the boss lane label.
@@ -121,6 +151,7 @@ pub fn build_menus(f: MenuFlags) -> Vec<Menu> {
                 MenuEntry::item("Job HP Defaults…", open_modal(ModalKind::JobDefaults)),
                 MenuEntry::item("Ability Colors…", open_modal(ModalKind::AbilityColors)),
                 MenuEntry::item("Mitigation Layout…", open_modal(ModalKind::MitLaneLayout)),
+                MenuEntry::item("Preferences…", open_modal(ModalKind::AppSettings)),
                 MenuEntry::separator(),
                 MenuEntry::choice(
                     "Appearance",

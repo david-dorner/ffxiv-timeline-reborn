@@ -7,6 +7,8 @@
 //! Layout: a row `content_height + 10px` high (including a 10px bottom border), a label
 //! pinned to the left edge and the lane content, which is the label strip (its height grows
 //! with the packed label rows) over the 64px pin track. Markers are zero-width columns on top.
+//! Scrolling down, the row slides under the ruler until the empty strip space above the
+//! topmost label on screen is gone, then stays pinned while the player lanes scroll under it.
 
 use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
 
@@ -23,19 +25,24 @@ use gpui_component::{
 
 use ffxiv_timeline_core::{
     domain::{
+        boss_ability_name::AliasDisplay,
         evaluate_timeline::TimelineEvaluation,
-        types::{BossAbilityInstance, BossAbilityType, TimelineFile, MAX_NAME_LEN},
+        hit_series::{find_hit, hits_of, last_hit_offset},
+        types::{effective_type, BossAbilityInstance, BossAbilityType, TimelineFile, MAX_NAME_LEN},
     },
     logic::{
         ability_color::ability_text_color,
         boss_label_packing::PackResult,
         boss_lane::{
-            commit_boss_name, content_height, end_is_valid, end_title, hover_ghost_width_px,
-            hover_sec, is_inert, is_lethal, marker_layout, marker_target_state, marker_title,
-            pack_boss_labels, phase_prefix_by_id, start_commit, start_is_valid, start_title,
-            strip_newlines, track_click_sec, MarkerLayout, BOSS_NAME_PLACEHOLDER,
+            commit_boss_name, content_height, end_is_valid, end_title, extra_hit_offsets,
+            hit_leader, hover_ghost_width_px, hover_sec, is_inert, is_lethal, lane_instances,
+            marker_base_name, marker_layout, marker_target_state, marker_title, pack_boss_labels,
+            phase_prefix_by_id, pinned_cutoff, series_hit_lines, start_commit, start_is_valid,
+            start_title, strip_newlines, track_click_sec, LeaderGeometry, MarkerLayout,
+            BOSS_NAME_PLACEHOLDER, MAX_LABEL_WIDTH_PX,
         },
-        timeline_constants::{snap_x_to_second, BOSS_TRACK_HEIGHT},
+        timeline_constants::{seconds_to_timecode, snap_x_to_second, BOSS_TRACK_HEIGHT},
+        view_state::focused_phase_range,
     },
     prefs::ability_colors::AbilityColorConfig,
     state::timeline_store::{BossInstanceInput, SelectedKind},
@@ -43,7 +50,7 @@ use ffxiv_timeline_core::{
 
 use super::{
     boss_placement_picker::BossPlacementPicker,
-    frame::{gridlines, sticky_layer, CanvasFrame, Sticky},
+    frame::{gridlines, pill_flips, sticky_layer, CanvasFrame, Sticky},
     palette::{ghost, marker, z, CanvasPalette, BOSS_ROW_BORDER},
     phase_dividers::PhaseDividers,
     pre_pull_shade::PrePullShade,
@@ -64,13 +71,20 @@ use crate::{
 const LABEL_HEIGHT: f32 = 18.0;
 /// Pixels around a marker's x in which its label / leader can still be on screen.
 const MARKER_REACH_PX: f32 = 160.0;
+/// A generous width of one character of the hover time pill, and the padding around it.
+const HOVER_PILL_CHAR_PX: f32 = 6.6;
+const HOVER_PILL_PAD_PX: f32 = 16.0;
 
-/// Memo of the label packing: it depends on the document, the zoom and the lane width only.
+/// Memo of the label packing: it depends on the document, the zoom, the lane width and
+/// which instances the strip shows.
 struct PackCache {
     timeline: Arc<TimelineFile>,
+    range: Option<(f64, f64)>,
+    hide_tank_busters: bool,
     px_per_sec: f64,
     start_sec: f64,
     lane_width_px: f64,
+    alias_display: AliasDisplay,
     prefixes: HashMap<String, String>,
     packed: PackResult,
 }
@@ -279,6 +293,7 @@ impl BossLane {
                     type_id,
                     effect_time: sec,
                     target_slot_ids: Vec::new(),
+                    ..Default::default()
                 })
             })
         });
@@ -311,30 +326,51 @@ impl BossLane {
 
     // ── Packing memo ──────────────────────────────────────────────────────────
 
-    fn ensure_pack(&mut self, timeline: &Arc<TimelineFile>, frame: &CanvasFrame) {
+    fn ensure_pack(
+        &mut self,
+        timeline: &Arc<TimelineFile>,
+        frame: &CanvasFrame,
+        alias_display: AliasDisplay,
+        range: Option<(f64, f64)>,
+        hide_tank_busters: bool,
+    ) {
         let fresh = self.pack.as_ref().is_some_and(|c| {
             Arc::ptr_eq(&c.timeline, timeline)
+                && c.range == range
+                && c.hide_tank_busters == hide_tank_busters
                 && c.px_per_sec == frame.px_per_sec
                 && c.start_sec == frame.start_sec
                 && c.lane_width_px == frame.lane_width_px
+                && c.alias_display == alias_display
         });
         if fresh {
             return;
         }
         let prefixes = phase_prefix_by_id(&timeline.boss_ability_instances, &timeline.phases);
-        let packed = pack_boss_labels(
+        let shown = lane_instances(
             &timeline.boss_ability_instances,
+            &timeline.boss_ability_types,
+            range,
+            timeline.metadata.fight_duration_sec,
+            hide_tank_busters,
+        );
+        let packed = pack_boss_labels(
+            &shown,
             &timeline.boss_ability_types,
             &prefixes,
             frame.px_per_sec,
             frame.start_sec,
             frame.lane_width_px,
+            alias_display,
         );
         self.pack = Some(PackCache {
             timeline: timeline.clone(),
+            range,
+            hide_tank_busters,
             px_per_sec: frame.px_per_sec,
             start_sec: frame.start_sec,
             lane_width_px: frame.lane_width_px,
+            alias_display,
             prefixes,
             packed,
         });
@@ -359,6 +395,30 @@ struct MarkerView {
     /// A tank buster: the label carries a tank-coloured stripe.
     tank_buster: bool,
     type_color: Option<Hsla>,
+    /// The pins of a series' later hits.
+    extra_hits: Vec<ExtraHit>,
+}
+
+/// A later hit of a multi-hit series: a pin of its own, joined to the series label.
+struct ExtraHit {
+    id: String,
+    /// Pin x, from the marker's (first hit's) x.
+    dx: f32,
+    leader: Option<[f32; 6]>,
+    lethal: bool,
+}
+
+/// A leader as the `[svg_left, svg_top, svg_width, svg_height, label_x, pin_x]` the
+/// marker paints.
+fn leader_array(l: LeaderGeometry) -> [f32; 6] {
+    [
+        l.svg_left as f32,
+        l.svg_top as f32,
+        l.svg_width as f32,
+        l.svg_height as f32,
+        l.label_x as f32,
+        l.pin_x as f32,
+    ]
 }
 
 impl Render for BossLane {
@@ -370,11 +430,22 @@ impl Render for BossLane {
         };
         let evaluation = app.evaluation();
         let colors = app.ability_colors().clone();
+        let settings = app.app_settings();
+        let alias_display = settings.alias_display;
         let selected_id = app
             .selected_instance()
             .filter(|s| s.kind == SelectedKind::Boss)
             .map(|s| s.id.clone());
         let selection_serial = app.boss_selection_serial();
+        let view = app.view();
+        let hide_tank_busters = view.hide_tank_busters;
+        let pin_lane = view.pin_boss_lane;
+        let range = focused_phase_range(
+            &timeline.phases,
+            view.phase_focus.as_deref(),
+            timeline.metadata.fight_duration_sec,
+            timeline.metadata.pre_pull_duration_sec.unwrap_or(0.0),
+        );
 
         let frame = CanvasFrame::get(cx);
         let p = frame.palette;
@@ -401,7 +472,7 @@ impl Render for BossLane {
             });
         }
 
-        self.ensure_pack(&timeline, &frame);
+        self.ensure_pack(&timeline, &frame, alias_display, range, hide_tank_busters);
         let rows = self.pack.as_ref().map_or(0, |c| c.packed.row_count);
         let (strip_h, content_h) = {
             let (strip, content) = content_height(rows);
@@ -414,23 +485,24 @@ impl Render for BossLane {
             self.selection_seen = Some(selection_serial);
             if let Some(inst) = selected_id
                 .as_deref()
-                .and_then(|id| timeline.boss_ability_instances.iter().find(|i| i.id == id))
+                .and_then(|id| find_hit(&timeline.boss_ability_instances, id))
+                .map(|hit| hit.instance)
             {
-                let top = ruler_height(timeline.phases.len());
-                frame.scroll_marker_into_view(
-                    window,
-                    frame.x_of(inst.effect_time),
-                    top,
-                    top + content_h,
-                );
+                // A pinned lane is always in view vertically: only scroll sideways.
+                frame.scroll_x_into_view(window, frame.x_of(inst.effect_time));
             }
         }
 
         let types = &timeline.boss_ability_types;
         let inert = is_inert(types.len());
 
-        // The markers whose label, leader or pin can be on screen.
-        let markers: Vec<MarkerView> = {
+        // The markers whose label, leader or pin can be on screen, and the topmost packed row
+        // among the labels actually on screen (it decides where the lane pins).
+        let visible_track = frame.scroll_x
+            ..frame.scroll_x - frame.label_region_px + f32::from(frame.viewport.width);
+        let half_label = MAX_LABEL_WIDTH_PX as f32 / 2.0;
+        let mut top_visible_row: Option<usize> = None;
+        let mut markers: Vec<MarkerView> = {
             let Some(cache) = self.pack.as_ref() else {
                 return div().into_any_element();
             };
@@ -442,25 +514,33 @@ impl Render for BossLane {
                 .filter_map(|inst| {
                     // Orphan instance (type missing): the store cascade should prevent it.
                     let ty = *type_map.get(inst.type_id.as_str())?;
-                    if !frame.is_visible(frame.x_of(inst.effect_time), MARKER_REACH_PX) {
+                    let last_time = inst.effect_time + last_hit_offset(inst);
+                    // The pins of a series sit anywhere between the first and last hit.
+                    let (first_x, last_x) = (frame.x_of(inst.effect_time), frame.x_of(last_time));
+                    let visible = frame.visible();
+                    if first_x - MARKER_REACH_PX > visible.end
+                        || last_x + MARKER_REACH_PX < visible.start
+                    {
                         return None;
                     }
+                    // Not packed: outside the focused phase or a hidden tank buster.
+                    let row = *cache.packed.row_by_instance_id.get(&inst.id)?;
                     let prefix = cache.prefixes.get(&inst.id).map_or("", String::as_str);
-                    let row = cache
-                        .packed
-                        .row_by_instance_id
-                        .get(&inst.id)
-                        .copied()
-                        .unwrap_or(0);
                     let layout = marker_layout(
                         inst.effect_time,
-                        &format!("{prefix}{}", ty.name),
+                        &format!("{prefix}{}", marker_base_name(inst, ty, alias_display)),
                         row,
                         f64::from(strip_h),
                         start_sec,
                         px_per_sec,
                         lane_w,
                     );
+                    let centre = (layout.left_px + layout.label_dx) as f32;
+                    if centre + half_label >= visible_track.start
+                        && centre - half_label <= visible_track.end
+                    {
+                        top_visible_row = top_visible_row.max(Some(row));
+                    }
                     Some(marker_view(
                         inst,
                         ty,
@@ -468,12 +548,33 @@ impl Render for BossLane {
                         &evaluation,
                         &colors,
                         selected_id.as_deref(),
+                        px_per_sec,
                     ))
                 })
                 .collect()
         };
 
-        let label = self.label(&frame, content_h, window, cx);
+        // Pinning: the lane scrolls up until its empty strip space is gone, then stays under
+        // the ruler. `hidden` is how much of it the ruler covers right now.
+        let ruler_h = ruler_height(timeline.phases.len());
+        // Unpinned, the lane scrolls away with the content (it still clips under the ruler).
+        let (cutoff, hidden) = if pin_lane {
+            let cutoff = pinned_cutoff(
+                f64::from(strip_h),
+                top_visible_row,
+                settings.pinned_boss_lane_full_height,
+            ) as f32;
+            (cutoff, frame.scroll_y.min(cutoff))
+        } else {
+            (f32::MAX, 0.0)
+        };
+        frame.pinned_top.set(if pin_lane {
+            ruler_h + content_h + BOSS_ROW_BORDER - cutoff
+        } else {
+            ruler_h
+        });
+
+        let label = self.label(&frame, content_h, hidden, window, cx);
 
         // ── Pin track ──
         let this = cx.entity();
@@ -506,18 +607,55 @@ impl Render for BossLane {
             .child(PrePullShade::new())
             .child(PhaseDividers::new());
         if let Some(sec) = hover_ghost {
+            // The snapped time sits beside the ghost; left of it near the visible right edge.
+            let ghost_w = hover_ghost_width_px(px_per_sec) as f32;
+            let x = frame.x_of(sec);
+            let time = seconds_to_timecode(sec);
+            let room = HOVER_PILL_CHAR_PX * time.chars().count() as f32 + HOVER_PILL_PAD_PX;
+            let visible_end =
+                frame.scroll_x - frame.label_region_px + f32::from(frame.viewport.width);
+            let flip = pill_flips(x, ghost_w + 4.0, room, visible_end);
             track = track.child(
                 div()
                     .absolute()
                     .top(px(2.0))
                     .bottom(px(2.0))
-                    .left(px(frame.x_of(sec)))
-                    .w(px(hover_ghost_width_px(px_per_sec) as f32))
+                    .left(px(x))
+                    .w(px(ghost_w))
                     .rounded(px(theme::RADIUS_SM))
                     .border_1()
                     .border_color(rgba_hex(ghost::BORDER))
-                    .bg(rgba_hex(ghost::FILL)),
+                    .bg(rgba_hex(ghost::FILL))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(1.0))
+                            .left(px(if flip { -room - 5.0 } else { ghost_w + 3.0 }))
+                            .w(px(room))
+                            .flex()
+                            .when(flip, |d| d.justify_end())
+                            .child(
+                                div()
+                                    .h(px(18.0))
+                                    .px(px(6.0))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .border_1()
+                                    .border_color(rgba_hex(ghost::BORDER))
+                                    .bg(rgb_hex(theme::BG_POPOVER))
+                                    .text_color(rgb_hex(theme::TEXT_MUTED))
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.0))
+                                    .child(time),
+                            ),
+                    ),
             );
+        }
+        if self.picker_at.is_none() {
+            frame.picker_bounds.set(None);
         }
         if let Some(sec) = self.picker_at {
             let pick_this = this.clone();
@@ -530,7 +668,9 @@ impl Render for BossLane {
                 move |_, cx: &mut App| {
                     close_this.update(cx, |t, cx| t.close_picker(cx));
                 },
-            );
+            )
+            .alias_display(alias_display)
+            .record_bounds(frame.picker_bounds.clone());
             // Anchored 4px below the track and centred on the second, painted above every row
             // and pinned label; flips above the track when there is no room below.
             let anchor = div()
@@ -580,20 +720,46 @@ impl Render for BossLane {
             .h(px(content_h))
             .child(strip)
             .child(track);
+        // The selected placement paints last, so its highlighted lines sit on top of any
+        // overlapping mechanics.
+        markers.sort_by_key(|m| m.selected);
         for m in markers {
             content = content.child(self.marker(m, &p, window, cx));
         }
 
+        // The row keeps its height in the flow; the content and the label paint in pinned
+        // layers (content first, so the label covers it when scrolled sideways). Both block
+        // the pointer from reaching the player lanes that scroll under them.
+        let row_h = content_h + BOSS_ROW_BORDER;
+        let pin = |x| Sticky::YAfter {
+            after: cutoff,
+            clip_top: ruler_h,
+            x,
+        };
+        let content = div()
+            .absolute()
+            .top_0()
+            .left(px(frame.label_region_px))
+            .h(px(row_h))
+            .border_b(px(BOSS_ROW_BORDER))
+            .border_color(p.boss_row_border)
+            .block_mouse_except_scroll()
+            .child(content);
+        let label = div()
+            .flex_none()
+            .h(px(row_h))
+            .border_b(px(BOSS_ROW_BORDER))
+            .border_color(p.boss_row_border)
+            .block_mouse_except_scroll()
+            .child(label);
         div()
             .relative()
             .flex()
             .flex_none()
             .w_full()
-            .h(px(content_h + BOSS_ROW_BORDER))
-            .border_b(px(BOSS_ROW_BORDER))
-            .border_color(p.boss_row_border)
-            .child(sticky_layer(z::LABEL, Sticky::X, label))
-            .child(content)
+            .h(px(row_h))
+            .child(sticky_layer(z::BOSS_LANE, pin(false), content))
+            .child(sticky_layer(z::BOSS_LANE, pin(true), label))
             .into_any_element()
     }
 }
@@ -604,6 +770,7 @@ impl BossLane {
         &self,
         frame: &CanvasFrame,
         height: f32,
+        hidden: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -628,18 +795,47 @@ impl BossLane {
             })
             // The kit pads a multi-line editor by `Size::input_px` (4px at `XSmall`, 0 vertical);
             // the negative margin takes that padding back.
+            // A multi-line editor ignores text alignment, so while it is not being edited it is
+            // transparent and a centred copy of the name (which wraps the same way) shows
+            // instead; the copy has no hitbox, so clicks still reach the editor.
             .child(
-                div().mx(px(-4.0)).child(
-                    Textarea::new(&self.name)
-                        .xsmall()
-                        .appearance(false)
-                        .bordered(false)
-                        .text_center()
-                        .text_color(p.boss_label_text)
-                        .text_size(theme::rem(0.9))
-                        .line_height(relative(1.2))
-                        .font_weight(FontWeight::BOLD),
-                ),
+                div()
+                    .relative()
+                    .mx(px(-4.0))
+                    .child(
+                        div().when(!focused, |d| d.opacity(0.0)).child(
+                            Textarea::new(&self.name)
+                                .xsmall()
+                                .appearance(false)
+                                .bordered(false)
+                                .text_center()
+                                .text_color(p.boss_label_text)
+                                .text_size(theme::rem(0.9))
+                                .line_height(relative(1.2))
+                                .font_weight(FontWeight::BOLD),
+                        ),
+                    )
+                    .when(!focused, |d| {
+                        let name = self.name.read(cx).value().to_string();
+                        let blank = name.is_empty();
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .px(px(4.0))
+                                .text_center()
+                                .text_color(p.boss_label_text)
+                                .text_size(theme::rem(0.9))
+                                .line_height(relative(1.2))
+                                .font_weight(FontWeight::BOLD)
+                                .when(blank, |d| d.opacity(0.5))
+                                .child(if blank {
+                                    BOSS_NAME_PLACEHOLDER.to_string()
+                                } else {
+                                    name
+                                }),
+                        )
+                    }),
             );
 
         let row = |label: &'static str, field: &Entity<TimecodeField>, title: String| {
@@ -671,6 +867,8 @@ impl BossLane {
             .gap(theme::rem(0.2))
             .px(theme::rem(0.5))
             .py(theme::rem(0.4))
+            // Centred in the part below the ruler while the lane slides under it.
+            .pt(theme::rem(0.4) + px(hidden))
             .bg(p.boss_label_bg)
             .border_r_1()
             .border_color(p.label_border)
@@ -731,6 +929,21 @@ impl BossLane {
                 m.type_color.unwrap_or(p.marker_label_text),
             )
         };
+        // The selected placement's pins and leaders (every hit of a series) are drawn in the
+        // selection accent, wider and glowing, so they stand out from overlapping mechanics.
+        let accent = p.marker_selected_ring;
+        let (pin_fill, glow_fill, leader_fill, line_w, pin_w, glow_blur) = if m.selected {
+            (accent, accent, accent, 2.0, 3.0, 6.0)
+        } else {
+            (
+                rgb_hex(pin_colour),
+                rgba_hex(pin_glow),
+                rgba_hex(leader_colour),
+                1.0,
+                2.0,
+                glow_blur,
+            )
+        };
         let ring = BoxShadow {
             color: p.marker_selected_ring,
             offset: point(px(0.0), px(0.0)),
@@ -762,6 +975,7 @@ impl BossLane {
             }
         };
         let select_key = select.clone();
+        let select_pins = select.clone();
         let title = m.title.clone();
         let label = div()
             .id(SharedString::from(format!("boss-marker-label-{}", m.id)))
@@ -835,14 +1049,14 @@ impl BossLane {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        let mut line = PathBuilder::stroke(px(1.0));
+                        let mut line = PathBuilder::stroke(px(line_w));
                         line.move_to(point(bounds.origin.x + px(label_x), bounds.origin.y));
                         line.line_to(point(
                             bounds.origin.x + px(pin_x),
                             bounds.origin.y + bounds.size.height,
                         ));
                         if let Ok(path) = line.build() {
-                            window.paint_path(path, rgba_hex(leader_colour));
+                            window.paint_path(path, leader_fill);
                         }
                     },
                 )
@@ -853,18 +1067,89 @@ impl BossLane {
                 .h(px(svg_h)),
             );
         }
+        for hit in &m.extra_hits {
+            let (hit_pin, hit_glow, hit_leader) = if m.selected {
+                (accent, accent, accent)
+            } else if m.needs_target {
+                (
+                    rgb_hex(marker::NEEDS_TARGET_PIN),
+                    rgba_hex(marker::NEEDS_TARGET_PIN_GLOW),
+                    rgba_hex(marker::NEEDS_TARGET_LEADER),
+                )
+            } else if hit.lethal {
+                (
+                    rgb_hex(marker::LETHAL_PIN),
+                    rgba_hex(marker::LETHAL_PIN_GLOW),
+                    rgba_hex(marker::LETHAL_LEADER),
+                )
+            } else {
+                (
+                    rgb_hex(marker::PIN),
+                    rgba_hex(marker::PIN_GLOW),
+                    rgba_hex(marker::LEADER),
+                )
+            };
+            if let Some([svg_left, svg_top, svg_w, svg_h, label_x, pin_x]) = hit.leader {
+                column = column.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let mut line = PathBuilder::stroke(px(line_w));
+                            line.move_to(point(bounds.origin.x + px(label_x), bounds.origin.y));
+                            line.line_to(point(
+                                bounds.origin.x + px(pin_x),
+                                bounds.origin.y + bounds.size.height,
+                            ));
+                            if let Ok(path) = line.build() {
+                                window.paint_path(path, hit_leader);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .left(px(svg_left))
+                    .top(px(svg_top))
+                    .w(px(svg_w))
+                    .h(px(svg_h)),
+                );
+            }
+            let select_hit = select_pins.clone();
+            column = column.child(
+                div()
+                    .id(SharedString::from(format!("boss-marker-pin-{}", hit.id)))
+                    .absolute()
+                    .left(px(hit.dx - pin_w / 2.0))
+                    .top(px(m.pin_top))
+                    .w(px(pin_w))
+                    .h(px(m.pin_height))
+                    .bg(hit_pin)
+                    .shadow(vec![BoxShadow {
+                        color: hit_glow,
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(glow_blur),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                    .block_mouse_except_scroll()
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| select_hit(window, cx))
+                    .tooltip({
+                        let title = title.clone();
+                        move |window, cx| Tooltip::new(title.clone()).build(window, cx)
+                    }),
+            );
+        }
         column
             .child(
                 div()
                     .id(SharedString::from(format!("boss-marker-pin-{}", m.id)))
                     .absolute()
-                    .left(px(-1.0))
+                    .left(px(-pin_w / 2.0))
                     .top(px(m.pin_top))
-                    .w(px(2.0))
+                    .w(px(pin_w))
                     .h(px(m.pin_height))
-                    .bg(rgb_hex(pin_colour))
+                    .bg(pin_fill)
                     .shadow(vec![BoxShadow {
-                        color: rgba_hex(pin_glow),
+                        color: glow_fill,
                         offset: point(px(0.0), px(0.0)),
                         blur_radius: px(glow_blur),
                         spread_radius: px(0.0),
@@ -885,7 +1170,10 @@ fn marker_view(
     evaluation: &TimelineEvaluation,
     colors: &AbilityColorConfig,
     selected_id: Option<&str>,
+    px_per_sec: f64,
 ) -> MarkerView {
+    let effective = effective_type(inst, ty);
+    let ty = &*effective;
     let target = marker_target_state(inst, ty);
     let lethal = is_lethal(&evaluation.damage_by_time, inst.effect_time);
     // The unset-target state wins the text/bg outright, so the type colour is suppressed there.
@@ -901,13 +1189,30 @@ fn marker_view(
         .and_then(parse_hex_color)
         .map(theme::readable_text)
     };
-    let title = marker_title(
+    let mut title = marker_title(
         &layout.display_name,
         inst.effect_time,
         ty,
         target.targets_unset,
         lethal,
     );
+    for line in series_hit_lines(inst) {
+        title.push('\n');
+        title.push_str(&line);
+    }
+    let extra_hits = extra_hit_offsets(inst)
+        .into_iter()
+        .zip(hits_of(inst).into_iter().skip(1))
+        .map(|(offset, hit)| {
+            let dx = offset * px_per_sec;
+            ExtraHit {
+                id: hit.id,
+                dx: dx as f32,
+                leader: hit_leader(&layout, dx).map(leader_array),
+                lethal: is_lethal(&evaluation.damage_by_time, hit.effect_time),
+            }
+        })
+        .collect();
     MarkerView {
         id: inst.id.clone(),
         left_px: layout.left_px as f32,
@@ -917,20 +1222,18 @@ fn marker_view(
         title: title.into(),
         pin_top: layout.pin_top as f32,
         pin_height: layout.pin_height as f32,
-        leader: layout.leader.map(|l| {
-            [
-                l.svg_left as f32,
-                l.svg_top as f32,
-                l.svg_width as f32,
-                l.svg_height as f32,
-                l.label_x as f32,
-                l.pin_x as f32,
-            ]
-        }),
+        leader: layout.leader.map(leader_array),
         lethal,
         needs_target: target.targets_unset,
-        selected: selected_id == Some(inst.id.as_str()),
+        selected: selected_id.is_some_and(|sel| {
+            sel == inst.id
+                || inst
+                    .series
+                    .as_ref()
+                    .is_some_and(|series| series.hits.iter().any(|h| h.id == sel))
+        }),
         tank_buster: ty.tank_buster.is_some(),
         type_color,
+        extra_hits,
     }
 }

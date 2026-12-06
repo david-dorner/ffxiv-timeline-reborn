@@ -13,21 +13,26 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
+use crate::domain::hit_series::trim_series_to;
 use crate::domain::job_hp::{resolve_default_hp, JobHpDefaults};
+use crate::domain::phases::{default_phase_name, phase_labels};
 use crate::domain::sanitize_text::{
     normalize_name_for_compare, sanitize_description, sanitize_single_line_name,
 };
 use crate::domain::types::{
-    BossAbilityInstance, BossAbilityType, BossTimelineFile, CoverageOverride, CoverageOverrideMode,
-    DamageType, FirstDraw, FreeformNote, JobOrUnset, MitigationInstance, ObservedDamageEntry,
-    Phase, PlayerSlot, Role, TankBuster, TargetPattern, TimelineFile, TimelineMetadata,
+    BossAbilityInstance, BossAbilityType, BossInstanceOverrides, BossTimelineFile,
+    CoverageOverride, CoverageOverrideMode, DamageType, FirstDraw, FreeformNote, HitSeries,
+    JobOrUnset, MitigationInstance, MultiHit, ObservedDamageEntry, Phase, PhaseKind, PlayerSlot,
+    Role, SeriesHit, TankBuster, TargetPattern, TimelineFile, TimelineMetadata,
     DEFAULT_FIGHT_DURATION_SEC, DEFAULT_HIT_SPACING_SEC, MAX_BASE_DAMAGE,
     MAX_BOSS_ABILITY_INSTANCES, MAX_BOSS_ABILITY_TYPES, MAX_DESC_LEN, MAX_FIGHT_DURATION_SEC,
     MAX_HIT_SPACING_SEC, MAX_IMPORT_CHARS, MAX_MITIGATION_INSTANCES, MAX_NAME_LEN, MAX_PHASES,
     MAX_PRE_PULL_SEC, MAX_TANK_BUSTER_HITS, MIN_HIT_SPACING_SEC, TIMELINE_SCHEMA_VERSION,
 };
 use crate::json::Json;
-use crate::persistence::upgrade::{upgrade_v2_to_v3, UpgradeSummary};
+use crate::persistence::upgrade::{
+    upgrade_v2_to_v3, upgrade_v3_to_v4, upgrade_v4_to_v5, UpgradeSummary,
+};
 use crate::util::{format_number, new_id, now_iso, trim_whitespace, truncate_utf16, utf16_len};
 
 // ─── Errors ─────────────────────────────────────────────────────────────────
@@ -125,7 +130,8 @@ pub fn serialize(timeline: &TimelineFile) -> String {
 }
 
 /// Build a boss-timeline file from a live [`TimelineFile`]. Strips per-roster
-/// fields (`target_slot_ids`, `no_full_heal_slot_ids`, `observed_damage`) --
+/// fields (`target_slot_ids`, `no_full_heal_slot_ids`, `observed_damage`, and a
+/// hit's own `target_slot_ids`) --
 /// they have no meaning outside the source Timeline's roster.
 pub fn serialize_boss_timeline(timeline: &TimelineFile) -> String {
     let file = BossTimelineFile {
@@ -143,6 +149,13 @@ pub fn serialize_boss_timeline(timeline: &TimelineFile) -> String {
                 // outside the source roster, so strip it like target_slot_ids.
                 no_full_heal_slot_ids: Vec::new(),
                 observed_damage: Vec::new(),
+                series: i.series.clone().map(|mut s| {
+                    for h in &mut s.hits {
+                        h.no_full_heal_slot_ids = Vec::new();
+                        h.target_slot_ids = None;
+                    }
+                    s
+                }),
                 ..i.clone()
             })
             .collect(),
@@ -216,6 +229,18 @@ fn boss_type_json(t: &BossAbilityType) -> Json {
             ]),
         ));
     }
+    if let Some(alias) = &t.alias {
+        o.push(("alias".to_string(), Json::str(alias)));
+    }
+    if let Some(mh) = t.multi_hit.filter(|mh| mh.hits > 1) {
+        o.push((
+            "multi_hit".to_string(),
+            Json::obj([
+                ("hits", num(f64::from(mh.hits))),
+                ("hit_spacing_sec", num(mh.hit_spacing_sec)),
+            ]),
+        ));
+    }
     Json::Obj(o)
 }
 
@@ -230,17 +255,81 @@ fn observed_json(e: &ObservedDamageEntry) -> Json {
     ])
 }
 
+fn overrides_json(o: &BossInstanceOverrides) -> Json {
+    let mut out = Vec::new();
+    if let Some(v) = o.base_damage {
+        out.push(("base_damage".to_string(), num(v)));
+    }
+    if let Some(v) = o.damage_type {
+        out.push(("damage_type".to_string(), Json::str(v.as_str())));
+    }
+    if let Some(v) = o.target_pattern {
+        out.push(("target_pattern".to_string(), Json::str(v.as_str())));
+    }
+    if let Some(v) = o.boss_targetable {
+        out.push(("boss_targetable".to_string(), Json::Bool(v)));
+    }
+    if let Some(v) = o.all_tanks {
+        out.push(("all_tanks".to_string(), Json::Bool(v)));
+    }
+    Json::Obj(out)
+}
+
 fn boss_instance_json(i: &BossAbilityInstance) -> Json {
-    Json::obj([
-        ("id", Json::str(&i.id)),
-        ("type_id", Json::str(&i.type_id)),
-        ("effect_time", num(i.effect_time)),
-        ("target_slot_ids", str_array(&i.target_slot_ids)),
-        ("no_full_heal_slot_ids", str_array(&i.no_full_heal_slot_ids)),
+    let mut o = vec![
+        ("id".to_string(), Json::str(&i.id)),
+        ("type_id".to_string(), Json::str(&i.type_id)),
+        ("effect_time".to_string(), num(i.effect_time)),
+        ("target_slot_ids".to_string(), str_array(&i.target_slot_ids)),
         (
-            "observed_damage",
+            "no_full_heal_slot_ids".to_string(),
+            str_array(&i.no_full_heal_slot_ids),
+        ),
+        (
+            "observed_damage".to_string(),
             Json::Arr(i.observed_damage.iter().map(observed_json).collect()),
         ),
+    ];
+    if !i.overrides.is_empty() {
+        o.push(("overrides".to_string(), overrides_json(&i.overrides)));
+    }
+    if let Some(label) = &i.label {
+        o.push(("label".to_string(), Json::str(label)));
+    }
+    if let Some(series) = &i.series {
+        o.push(("series".to_string(), series_json(series)));
+    }
+    Json::Obj(o)
+}
+
+fn series_json(series: &HitSeries) -> Json {
+    let hits = series
+        .hits
+        .iter()
+        .map(|h| {
+            let mut o = vec![("id".to_string(), Json::str(&h.id))];
+            if let Some(v) = h.offset_sec {
+                o.push(("offset_sec".to_string(), num(v)));
+            }
+            if let Some(v) = &h.label {
+                o.push(("label".to_string(), Json::str(v)));
+            }
+            if !h.overrides.is_empty() {
+                o.push(("overrides".to_string(), overrides_json(&h.overrides)));
+            }
+            o.push((
+                "no_full_heal_slot_ids".to_string(),
+                str_array(&h.no_full_heal_slot_ids),
+            ));
+            if let Some(targets) = &h.target_slot_ids {
+                o.push(("target_slot_ids".to_string(), str_array(targets)));
+            }
+            Json::Obj(o)
+        })
+        .collect();
+    Json::obj([
+        ("hit_spacing_sec", num(series.hit_spacing_sec)),
+        ("hits", Json::Arr(hits)),
     ])
 }
 
@@ -291,11 +380,15 @@ fn mit_instance_json(m: &MitigationInstance) -> Json {
 }
 
 fn phase_json(p: &Phase) -> Json {
-    Json::obj([
-        ("id", Json::str(&p.id)),
-        ("start_time", num(p.start_time)),
-        ("name", Json::str(&p.name)),
-    ])
+    let mut o = vec![
+        ("id".to_string(), Json::str(&p.id)),
+        ("start_time".to_string(), num(p.start_time)),
+        ("name".to_string(), Json::str(&p.name)),
+    ];
+    if p.kind == PhaseKind::Intermission {
+        o.push(("kind".to_string(), Json::str("intermission")));
+    }
+    Json::Obj(o)
 }
 
 fn note_json(n: &FreeformNote) -> Json {
@@ -414,19 +507,20 @@ fn parse_gated(json: &str) -> R<Value> {
     serde_json::from_str(preparse_gate(json)?).map_err(|e| TimelineFileError::Syntax(e.to_string()))
 }
 
+/// The oldest schema version the loaders still read (and upgrade).
+const OLDEST_READABLE_SCHEMA_VERSION: u32 = 2;
+
 /// The schema_version + kind gates shared by both loaders; returns the file's
-/// version (the current one or the one before). `parsed` is a non-null JSON value;
-/// anything that is not an object has no `schema_version`.
+/// version (from [`OLDEST_READABLE_SCHEMA_VERSION`] up to the current one). `parsed`
+/// is a non-null JSON value; anything that is not an object has no `schema_version`.
 fn gate(parsed: &Value, expected_kind: &str) -> R<u32> {
     let file_version = parsed.as_object().and_then(|o| o.get("schema_version"));
-    let version = match file_version.and_then(Value::as_f64) {
-        Some(v) if v == f64::from(TIMELINE_SCHEMA_VERSION) => TIMELINE_SCHEMA_VERSION,
-        Some(v) if v == f64::from(TIMELINE_SCHEMA_VERSION - 1) => TIMELINE_SCHEMA_VERSION - 1,
-        _ => {
-            return Err(TimelineFileError::SchemaVersion {
-                file_version: file_version.cloned(),
-            })
-        }
+    let Some(version) = (OLDEST_READABLE_SCHEMA_VERSION..=TIMELINE_SCHEMA_VERSION)
+        .find(|v| file_version.and_then(Value::as_f64) == Some(f64::from(*v)))
+    else {
+        return Err(TimelineFileError::SchemaVersion {
+            file_version: file_version.cloned(),
+        });
     };
     let file_kind = parsed.as_object().and_then(|o| o.get("kind"));
     if file_kind.and_then(Value::as_str) != Some(expected_kind) {
@@ -454,19 +548,35 @@ pub fn deserialize_with_summary(
     defaults: &JobHpDefaults,
 ) -> R<(TimelineFile, UpgradeSummary)> {
     let mut parsed = parse_gated(json)?;
-    let summary = if gate(&parsed, "timeline")? == TIMELINE_SCHEMA_VERSION {
-        UpgradeSummary::default()
-    } else {
+    let version = gate(&parsed, "timeline")?;
+    let summary = if version == 2 {
         upgrade_v2_to_v3(&mut parsed)
+    } else {
+        UpgradeSummary {
+            from_version: version,
+            ..UpgradeSummary::default()
+        }
     };
+    if version <= 3 {
+        upgrade_v3_to_v4(&mut parsed);
+    }
+    if version <= 4 {
+        upgrade_v4_to_v5(&mut parsed);
+    }
     Ok((validate_timeline_file(&parsed, defaults)?, summary))
 }
 
 /// A boss-timeline file holds no mitigation instances and no roster, so an older
-/// file loads as it is.
+/// file needs no upgrade beyond its version number.
 pub fn deserialize_boss_timeline(json: &str) -> R<BossTimelineFile> {
-    let parsed = parse_gated(json)?;
-    gate(&parsed, "boss_timeline")?;
+    let mut parsed = parse_gated(json)?;
+    let version = gate(&parsed, "boss_timeline")?;
+    if version <= 3 {
+        upgrade_v3_to_v4(&mut parsed);
+    }
+    if version <= 4 {
+        upgrade_v4_to_v5(&mut parsed);
+    }
     validate_boss_timeline_file(&parsed)
 }
 
@@ -780,6 +890,10 @@ fn validate_boss_ability_type(v: &Value, path: &str) -> R<BossAbilityType> {
     let description = opt_str_field(o, path, "description")?
         .map(|d| truncate_utf16(&sanitize_description(&d), MAX_DESC_LEN).to_string());
     let tank_buster = validate_tank_buster(o, path, target_pattern)?;
+    let alias = opt_str_field(o, path, "alias")?
+        .map(|a| clean_name(&a))
+        .filter(|a| !a.is_empty());
+    let multi_hit = validate_multi_hit(o, path, tank_buster.is_some())?;
     Ok(BossAbilityType {
         id,
         name: raw_name,
@@ -789,7 +903,67 @@ fn validate_boss_ability_type(v: &Value, path: &str) -> R<BossAbilityType> {
         boss_targetable,
         description,
         tank_buster,
+        alias,
+        multi_hit,
     })
+}
+
+/// A whole number of hits in `1..=MAX_TANK_BUSTER_HITS`; absent = 1.
+fn validate_hits(o: &Map<String, Value>, path: &str) -> R<u8> {
+    match opt_num_field(o, path, "hits")? {
+        None => Ok(1),
+        Some(n) if n.fract() == 0.0 && (1.0..=f64::from(MAX_TANK_BUSTER_HITS)).contains(&n) => {
+            Ok(n as u8)
+        }
+        Some(_) => Err(verr(
+            child_path(path, "hits"),
+            format!("must be a whole number from 1 to {MAX_TANK_BUSTER_HITS}"),
+        )),
+    }
+}
+
+/// A whole number of seconds in the allowed range; absent = the default.
+fn validate_hit_spacing(o: &Map<String, Value>, path: &str) -> R<f64> {
+    match opt_num_field(o, path, "hit_spacing_sec")? {
+        None => Ok(DEFAULT_HIT_SPACING_SEC),
+        Some(n)
+            if n.fract() == 0.0 && (MIN_HIT_SPACING_SEC..=MAX_HIT_SPACING_SEC).contains(&n) =>
+        {
+            Ok(n)
+        }
+        Some(_) => Err(verr(
+            child_path(path, "hit_spacing_sec"),
+            format!(
+                "must be a whole number of seconds from {MIN_HIT_SPACING_SEC} to {MAX_HIT_SPACING_SEC}"
+            ),
+        )),
+    }
+}
+
+/// The optional `multi_hit` object of a regular boss ability type; a tank buster keeps
+/// its series in `tank_buster`, so the two together are rejected. One hit reads as none.
+fn validate_multi_hit(
+    o: &Map<String, Value>,
+    path: &str,
+    is_tank_buster: bool,
+) -> R<Option<MultiHit>> {
+    if o.get("multi_hit").is_none() {
+        return Ok(None);
+    }
+    if is_tank_buster {
+        return Err(verr(
+            child_path(path, "multi_hit"),
+            "a tank buster keeps its hits in tank_buster",
+        ));
+    }
+    let mh_path = child_path(path, "multi_hit");
+    let mh = obj_field(o, path, "multi_hit")?;
+    let hits = validate_hits(mh, &mh_path)?;
+    let hit_spacing_sec = validate_hit_spacing(mh, &mh_path)?;
+    Ok((hits > 1).then_some(MultiHit {
+        hits,
+        hit_spacing_sec,
+    }))
 }
 
 /// The optional `tank_buster` object of a boss ability type. A tank buster is never
@@ -813,34 +987,8 @@ fn validate_tank_buster(
         ));
     }
     let all_tanks = opt_bool_field(tb, &tb_path, "all_tanks")?.unwrap_or(true);
-    let hits = match opt_num_field(tb, &tb_path, "hits")? {
-        None => 1,
-        Some(n) if n.fract() == 0.0 && (1.0..=f64::from(MAX_TANK_BUSTER_HITS)).contains(&n) => {
-            n as u8
-        }
-        Some(_) => {
-            return Err(verr(
-                child_path(&tb_path, "hits"),
-                format!("must be a whole number from 1 to {MAX_TANK_BUSTER_HITS}"),
-            ))
-        }
-    };
-    let hit_spacing_sec = match opt_num_field(tb, &tb_path, "hit_spacing_sec")? {
-        None => DEFAULT_HIT_SPACING_SEC,
-        Some(n)
-            if n.fract() == 0.0 && (MIN_HIT_SPACING_SEC..=MAX_HIT_SPACING_SEC).contains(&n) =>
-        {
-            n
-        }
-        Some(_) => {
-            return Err(verr(
-                child_path(&tb_path, "hit_spacing_sec"),
-                format!(
-                    "must be a whole number of seconds from {MIN_HIT_SPACING_SEC} to {MAX_HIT_SPACING_SEC}"
-                ),
-            ))
-        }
-    };
+    let hits = validate_hits(tb, &tb_path)?;
+    let hit_spacing_sec = validate_hit_spacing(tb, &tb_path)?;
     Ok(Some(TankBuster {
         all_tanks,
         hits,
@@ -893,6 +1041,20 @@ fn validate_boss_ability_instance(v: &Value, path: &str) -> R<BossAbilityInstanc
         .enumerate()
         .map(|(i, el)| validate_observed_damage_entry(el, &format!("{od_path}[{i}]")))
         .collect::<R<Vec<_>>>()?;
+    let overrides = validate_instance_overrides(o, path)?;
+    let label = validate_label(o, path)?;
+    let mut no_full_heal_slot_ids = no_full_heal_slot_ids;
+    let series = validate_series(o, path, &id)?.map(|mut series| {
+        // Each hit keeps its own no-full-heal slots; a list on the placement
+        // belongs to its first hit.
+        let first = &mut series.hits[0].no_full_heal_slot_ids;
+        for slot in std::mem::take(&mut no_full_heal_slot_ids) {
+            if !first.contains(&slot) {
+                first.push(slot);
+            }
+        }
+        series
+    });
     Ok(BossAbilityInstance {
         id,
         type_id,
@@ -900,6 +1062,137 @@ fn validate_boss_ability_instance(v: &Value, path: &str) -> R<BossAbilityInstanc
         target_slot_ids,
         no_full_heal_slot_ids,
         observed_damage,
+        overrides,
+        label,
+        series,
+    })
+}
+
+/// The optional `label` of a placement or hit: cleaned like a name; blank = none.
+fn validate_label(o: &Map<String, Value>, path: &str) -> R<Option<String>> {
+    Ok(opt_str_field(o, path, "label")?
+        .map(|l| clean_name(&l))
+        .filter(|l| !l.is_empty()))
+}
+
+/// The optional `series` object of a multi-hit placement: `hit_spacing_sec` as on
+/// a type, and 2 to `MAX_TANK_BUSTER_HITS` hits with distinct ids, the first one
+/// carrying the placement's id and no offset.
+fn validate_series(o: &Map<String, Value>, path: &str, id: &str) -> R<Option<HitSeries>> {
+    if o.get("series").is_none() {
+        return Ok(None);
+    }
+    let s_path = child_path(path, "series");
+    let so = obj_field(o, path, "series")?;
+    let hit_spacing_sec = validate_hit_spacing(so, &s_path)?;
+    let hits_path = child_path(&s_path, "hits");
+    let arr = arr_field(so, &s_path, "hits")?;
+    if !(2..=usize::from(MAX_TANK_BUSTER_HITS)).contains(&arr.len()) {
+        return Err(verr(
+            hits_path,
+            format!("must have 2 to {MAX_TANK_BUSTER_HITS} entries"),
+        ));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut hits = Vec::with_capacity(arr.len());
+    for (i, el) in arr.iter().enumerate() {
+        let h_path = format!("{hits_path}[{i}]");
+        let ho = as_object(Some(el), &h_path)?;
+        let hit_id = str_field(ho, &h_path, "id")?;
+        if i == 0 && hit_id != id {
+            return Err(verr(
+                child_path(&h_path, "id"),
+                "the first hit must carry the placement's id",
+            ));
+        }
+        if !seen.insert(hit_id.clone()) {
+            return Err(verr(
+                child_path(&h_path, "id"),
+                "duplicates another hit's id",
+            ));
+        }
+        let offset_sec = match opt_num_field(ho, &h_path, "offset_sec")? {
+            Some(_) if i == 0 => {
+                return Err(verr(
+                    child_path(&h_path, "offset_sec"),
+                    "the first hit has no offset",
+                ))
+            }
+            Some(n) if !(0.0..=MAX_FIGHT_DURATION_SEC).contains(&n) => {
+                return Err(verr(
+                    child_path(&h_path, "offset_sec"),
+                    format!("must be from 0 to {MAX_FIGHT_DURATION_SEC}"),
+                ))
+            }
+            other => other,
+        };
+        let no_full_heal_slot_ids = if ho.get("no_full_heal_slot_ids").is_none() {
+            Vec::new()
+        } else {
+            string_array_field(ho, &h_path, "no_full_heal_slot_ids")?
+        };
+        // Absent = the hit lands on the placement's targets.
+        let target_slot_ids = if ho.get("target_slot_ids").is_none() {
+            None
+        } else {
+            Some(string_array_field(ho, &h_path, "target_slot_ids")?)
+        };
+        hits.push(SeriesHit {
+            id: hit_id,
+            offset_sec,
+            label: validate_label(ho, &h_path)?,
+            overrides: validate_instance_overrides(ho, &h_path)?,
+            no_full_heal_slot_ids,
+            target_slot_ids,
+        });
+    }
+    Ok(Some(HitSeries {
+        hit_spacing_sec,
+        hits,
+    }))
+}
+
+/// The optional `overrides` object of a boss ability instance; absent = none. Whether
+/// an override fits the instance's type is checked by [`assert_override_rules`].
+fn validate_instance_overrides(o: &Map<String, Value>, path: &str) -> R<BossInstanceOverrides> {
+    if o.get("overrides").is_none() {
+        return Ok(BossInstanceOverrides::default());
+    }
+    let ov_path = child_path(path, "overrides");
+    let ov = obj_field(o, path, "overrides")?;
+    let base_damage = if ov.get("base_damage").is_none() {
+        None
+    } else {
+        Some(MAX_BASE_DAMAGE.min(non_negative_field(ov, &ov_path, "base_damage")?))
+    };
+    let damage_type = if ov.get("damage_type").is_none() {
+        None
+    } else {
+        Some(enum_field(
+            ov,
+            &ov_path,
+            "damage_type",
+            DamageType::parse,
+            &damage_type_names(),
+        )?)
+    };
+    let target_pattern = if ov.get("target_pattern").is_none() {
+        None
+    } else {
+        Some(enum_field(
+            ov,
+            &ov_path,
+            "target_pattern",
+            TargetPattern::parse,
+            &target_pattern_names(),
+        )?)
+    };
+    Ok(BossInstanceOverrides {
+        base_damage,
+        damage_type,
+        target_pattern,
+        boss_targetable: opt_bool_field(ov, &ov_path, "boss_targetable")?,
+        all_tanks: opt_bool_field(ov, &ov_path, "all_tanks")?,
     })
 }
 
@@ -1015,17 +1308,48 @@ fn validate_only_slot_ids(o: &Map<String, Value>, path: &str) -> R<Vec<String>> 
     Ok(ids)
 }
 
+/// Validates the `phases` array. An empty name falls back to the default name of the
+/// phase's kind and its number among phases of that kind.
+fn validate_phases(arr: &[Value], path: &str) -> R<Vec<Phase>> {
+    let mut phases = arr
+        .iter()
+        .enumerate()
+        .map(|(i, el)| validate_phase(el, &format!("{path}[{i}]"), i))
+        .collect::<R<Vec<_>>>()?;
+    let labels = phase_labels(&phases);
+    for (p, label) in phases.iter_mut().zip(labels) {
+        if p.name.is_empty() {
+            p.name = default_phase_name(p.kind, label.number);
+        }
+    }
+    Ok(phases)
+}
+
+/// One phase; a blank name stays empty for [`validate_phases`] to fill in.
 fn validate_phase(v: &Value, path: &str, index: usize) -> R<Phase> {
     let o = as_object(Some(v), path)?;
-    let trimmed = clean_name(&str_field(o, path, "name")?);
+    let name = clean_name(&str_field(o, path, "name")?);
+    let kind = match opt_str_field(o, path, "kind")?.as_deref() {
+        None | Some("phase") => PhaseKind::Phase,
+        Some("intermission") if index > 0 => PhaseKind::Intermission,
+        Some("intermission") => {
+            return Err(verr(
+                child_path(path, "kind"),
+                "the first phase cannot be an intermission",
+            ))
+        }
+        Some(_) => {
+            return Err(verr(
+                child_path(path, "kind"),
+                "must be one of phase, intermission",
+            ))
+        }
+    };
     Ok(Phase {
         id: str_field(o, path, "id")?,
         start_time: non_negative_field(o, path, "start_time")?,
-        name: if trimmed.is_empty() {
-            format!("Phase {}", index + 1)
-        } else {
-            trimmed
-        },
+        name,
+        kind,
     })
 }
 
@@ -1127,17 +1451,19 @@ pub fn validate_timeline_file(parsed: &Value, defaults: &JobHpDefaults) -> R<Tim
         &boss_ability_types,
         "$.boss_ability_instances",
     )?;
+    assert_override_rules(
+        &boss_ability_instances,
+        &boss_ability_types,
+        "$.boss_ability_instances",
+    )?;
+    assert_series_ids_unique(&boss_ability_instances, "$.boss_ability_instances")?;
     let pre_pull = metadata.pre_pull_duration_sec.unwrap_or(0.0);
     let mitigation_instances =
         map_validated(mit_instances_arr, "$.mitigation_instances", |el, path| {
             validate_mitigation_instance(el, path, pre_pull)
         })?;
     assert_no_duplicate_mit_placements(&mitigation_instances, "$.mitigation_instances")?;
-    let phases = phases_arr
-        .iter()
-        .enumerate()
-        .map(|(i, el)| validate_phase(el, &format!("$.phases[{i}]"), i))
-        .collect::<R<Vec<_>>>()?;
+    let phases = validate_phases(phases_arr, "$.phases")?;
     // Cull instances and phases that lie past the clamped fight_duration_sec.
     // Same rule as set_fight_duration: instance.effect_time <= clamped, phase.start_time
     // < clamped. The store's load_timeline does not re-clamp, so this is the last
@@ -1201,11 +1527,13 @@ pub fn validate_boss_timeline_file(parsed: &Value) -> R<BossTimelineFile> {
         &boss_ability_types,
         "$.boss_ability_instances",
     )?;
-    let phases = phases_arr
-        .iter()
-        .enumerate()
-        .map(|(i, el)| validate_phase(el, &format!("$.phases[{i}]"), i))
-        .collect::<R<Vec<_>>>()?;
+    assert_override_rules(
+        &boss_ability_instances,
+        &boss_ability_types,
+        "$.boss_ability_instances",
+    )?;
+    assert_series_ids_unique(&boss_ability_instances, "$.boss_ability_instances")?;
+    let phases = validate_phases(phases_arr, "$.phases")?;
     let (boss_ability_instances, _, phases) = cull_past_duration(
         fight_duration_sec,
         boss_ability_instances,
@@ -1250,6 +1578,10 @@ fn cull_past_duration(
         boss_instances
             .into_iter()
             .filter(|i| i.effect_time <= clamped)
+            .map(|mut i| {
+                trim_series_to(&mut i, clamped);
+                i
+            })
             .collect(),
         mit_instances
             .into_iter()
@@ -1262,14 +1594,15 @@ fn cull_past_duration(
     )
 }
 
-// Boss ability type names must be unique within a timeline. Matches the
-// store's DuplicateNameError check (normalize_name_for_compare collapses NBSP,
+// Boss ability type names must be unique within a timeline among tank busters and
+// among regular abilities (a buster and a regular ability may share a name). Matches
+// the store's DuplicateName check (normalize_name_for_compare collapses NBSP,
 // ZWJ/ZWNJ, whitespace runs, and case). Rejecting on import keeps the
 // picker UI single-valued and stops dupes from sneaking in via hand-edit.
 fn assert_unique_type_names(types: &[BossAbilityType], path: &str) -> R<()> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut seen: HashMap<(bool, String), usize> = HashMap::new();
     for (i, t) in types.iter().enumerate() {
-        let key = normalize_name_for_compare(&t.name);
+        let key = (t.tank_buster.is_some(), normalize_name_for_compare(&t.name));
         if let Some(prev) = seen.get(&key) {
             return Err(verr(
                 format!("{path}[{i}].name"),
@@ -1297,6 +1630,72 @@ fn assert_type_references(
                 format!("{path}[{i}].type_id"),
                 "does not reference any boss_ability_types[].id",
             ));
+        }
+    }
+    Ok(())
+}
+
+// A series hit's id keys damage results, coverage overrides and conflicts, so it must
+// not repeat a placement's id or another series' hit id. (The first hit carries its
+// placement's id by rule and is skipped.)
+fn assert_series_ids_unique(instances: &[BossAbilityInstance], path: &str) -> R<()> {
+    let mut seen: HashSet<&str> = instances.iter().map(|i| i.id.as_str()).collect();
+    for (i, inst) in instances.iter().enumerate() {
+        for (h, hit) in inst
+            .series
+            .iter()
+            .flat_map(|s| s.hits.iter())
+            .enumerate()
+            .skip(1)
+        {
+            if !seen.insert(hit.id.as_str()) {
+                return Err(verr(
+                    format!("{path}[{i}].series.hits[{h}].id"),
+                    "duplicates another placement or hit id",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// A tank buster is never raidwide, and only a tank buster has `all_tanks`: reject an
+// instance override that says otherwise. Dangling type ids are caught beforehand.
+fn assert_override_rules(
+    instances: &[BossAbilityInstance],
+    types: &[BossAbilityType],
+    path: &str,
+) -> R<()> {
+    let is_buster: HashMap<&str, bool> = types
+        .iter()
+        .map(|t| (t.id.as_str(), t.tank_buster.is_some()))
+        .collect();
+    for (i, inst) in instances.iter().enumerate() {
+        let buster = is_buster
+            .get(inst.type_id.as_str())
+            .copied()
+            .unwrap_or(false);
+        let hit_overrides = inst.series.iter().flat_map(|s| {
+            s.hits
+                .iter()
+                .enumerate()
+                .map(move |(h, hit)| (format!("{path}[{i}].series.hits[{h}]"), &hit.overrides))
+        });
+        for (at, o) in
+            std::iter::once((format!("{path}[{i}]"), &inst.overrides)).chain(hit_overrides)
+        {
+            if buster && o.target_pattern == Some(TargetPattern::Raidwide) {
+                return Err(verr(
+                    format!("{at}.overrides.target_pattern"),
+                    "a tank buster must be targeted or stack",
+                ));
+            }
+            if !buster && o.all_tanks.is_some() {
+                return Err(verr(
+                    format!("{at}.overrides.all_tanks"),
+                    "only a tank buster can hit every tank",
+                ));
+            }
         }
     }
     Ok(())

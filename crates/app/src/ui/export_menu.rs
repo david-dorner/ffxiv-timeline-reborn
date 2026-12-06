@@ -1,7 +1,7 @@
 //! The header "Export" button with its dropdown (Share as text/image).
 //!
 //! The dropdown rows: Markdown (Discord) opens the Share modal, Image (.png) switches to the
-//! Simple view and opens the Image Export modal; the Spreadsheet and CSV rows are the
+//! Simple view, where its toolbar exports the image; the Spreadsheet and CSV rows are the
 //! disabled placeholders with the "Soon" badge.
 //!
 //! Behaviour: click the button to toggle; ArrowDown / Enter / Space on the focused

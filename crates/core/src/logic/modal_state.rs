@@ -30,7 +30,6 @@ impl ModalState {
 pub struct Modals {
     pub ability_colors: ModalState,
     pub add_phase: ModalState,
-    pub image_export: ModalState,
     pub job_defaults: ModalState,
     pub mit_lane_layout: ModalState,
     pub mit_reference: ModalState,

@@ -11,7 +11,7 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, ClickEvent, Context, DispatchPhase, Div,
-    ElementId, Entity, Focusable as _, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    ElementId, Entity, Focusable as _, Hsla, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Render, RenderOnce, SharedString, Subscription, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -28,10 +28,11 @@ use ffxiv_timeline_core::{
 };
 
 use crate::ui::{
-    buttons::ButtonKind,
+    buttons::{ButtonKind, ButtonSize},
     controls::{AppButton, ButtonLook},
     fields::limit_length,
     focus::{focus_ring_shadows, focus_ring_style, offset_outline},
+    modal::popover_header,
     panels::target_picker::PressBounds,
     popover_fit::fit_popover,
     shared::{job_color, JobIcon},
@@ -177,28 +178,6 @@ impl JobPicker {
     /// The drop confirmation shown when the change would delete the slot's mits.
     fn confirm_view(&self, pending: PendingChange, cx: &mut Context<Self>) -> Div {
         let p = &self.props;
-        let button = |id: &'static str,
-                      bg: theme::Token,
-                      hover: theme::Token,
-                      fg: theme::Token,
-                      border: theme::Token| {
-            div()
-                .id(id)
-                .flex_none()
-                .px(theme::rem(0.7))
-                .py(theme::rem(0.35))
-                .rounded(px(theme::RADIUS_MD))
-                .border_1()
-                .border_color(rgb_hex(border))
-                .bg(rgb_hex(bg))
-                .text_color(rgb_hex(fg))
-                .text_size(theme::rem(0.75))
-                .line_height(theme::line_height(0.0, 0.75))
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .hover(move |s| s.bg(rgb_hex(hover)))
-                .focus_visible(|s| focus_ring_style(s, focus_ring_shadows()))
-        };
         div()
             .flex()
             .flex_col()
@@ -216,31 +195,27 @@ impl JobPicker {
                     .justify_end()
                     .gap(theme::rem(0.5))
                     .child(
-                        button(
+                        AppButton::new(
                             "job-picker-confirm-cancel",
-                            theme::BG_BUTTON,
-                            theme::BG_ENTRY_HOVER,
-                            theme::TEXT_LABEL,
-                            theme::BORDER_STRONG,
+                            ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Compact)),
                         )
+                        .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pending = None;
                             cx.notify();
-                        }))
-                        .child("Cancel"),
+                        })),
                     )
                     .child(
-                        button(
+                        AppButton::new(
                             "job-picker-confirm-ok",
-                            theme::DANGER_FILL,
-                            theme::DANGER_FILL_HOVER,
-                            theme::DANGER_FILL_TEXT,
-                            theme::DANGER_FILL_BORDER,
+                            ButtonLook::Kind(ButtonKind::Danger(ButtonSize::Compact)),
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.commit(pending.target(), window, cx);
-                        }))
-                        .child(confirm_ok_label(pending)),
+                        .label(confirm_ok_label(pending))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.commit(pending.target(), window, cx);
+                            },
+                        )),
                     ),
             )
     }
@@ -252,28 +227,16 @@ fn clear_button(
     current: JobOrUnset,
     mit_count: usize,
 ) -> impl IntoElement {
-    div()
-        .id("job-picker-clear")
-        .mt(theme::rem(0.55))
-        .w_full()
-        .flex()
-        .justify_center()
-        .p(theme::rem(0.35))
-        .rounded(px(theme::RADIUS_MD))
-        .border_1()
-        .border_color(rgb_hex(theme::DANGER_BG_BORDER))
-        .bg(rgb_hex(theme::DANGER_BG))
-        .text_color(rgb_hex(theme::DANGER_TEXT_PINK))
-        .text_size(theme::rem(0.75))
-        .line_height(theme::line_height(0.0, 0.75))
-        .font_weight(FontWeight::SEMIBOLD)
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb_hex(theme::DANGER_BG_HOVER)))
-        .focus_visible(|s| focus_ring_style(s, focus_ring_shadows()))
+    div().mt(theme::rem(0.55)).flex().justify_center().child(
+        AppButton::new(
+            "job-picker-clear",
+            ButtonLook::Kind(ButtonKind::Danger(ButtonSize::Compact)),
+        )
+        .label("Clear slot (unset)")
         .on_click(cx.listener(move |this, _, window, cx| {
             this.act(clear_slot(current, mit_count), window, cx);
-        }))
-        .child("Clear slot (unset)")
+        })),
+    )
 }
 
 impl Render for JobPicker {
@@ -292,26 +255,18 @@ impl Render for JobPicker {
                     .line_height(px(14.))
                     .p_0()
                     .h_auto();
-                let header = div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .mb(theme::rem(0.45))
-                    .text_size(theme::rem(0.75))
-                    .line_height(theme::line_height(0.0, 0.75))
-                    .text_color(rgb_hex(theme::TEXT_LABEL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(header_line(p.current_job, p.slot_index))
-                    .child(
-                        AppButton::new(
-                            "job-picker-popover-close",
-                            ButtonLook::Kind(ButtonKind::CloseGlyphSmall),
-                        )
-                        .label("×")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.request_close(window, cx);
-                        })),
-                    );
+                let header = div().mb(theme::rem(0.45)).child(popover_header(
+                    window,
+                    "job-picker-popover-close",
+                    header_line(p.current_job, p.slot_index),
+                    {
+                        let this = cx.weak_entity();
+                        move |window, cx| {
+                            this.update(cx, |this, cx| this.request_close(window, cx))
+                                .ok();
+                        }
+                    },
+                ));
                 let rename = div().mb(theme::rem(0.5)).child(
                     div()
                         .relative()

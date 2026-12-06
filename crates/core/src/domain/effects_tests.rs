@@ -33,6 +33,8 @@ fn boss_types() -> Vec<BossAbilityType> {
         boss_targetable: true,
         tank_buster: None,
         description: None,
+        alias: None,
+        multi_hit: None,
     };
     vec![
         make("raid", TargetPattern::Raidwide),

@@ -836,13 +836,13 @@ fn g8_a_sage_plan_with_more_spenders_than_addersgall_is_flagged_only_where_short
 // ─── Round trip ─────────────────────────────────────────────────────────────
 
 #[test]
-fn g5_an_upgraded_plan_is_saved_as_version_3_without_ranks_and_reads_back_the_same() {
+fn g5_an_upgraded_plan_is_saved_as_version_5_without_ranks_and_reads_back_the_same() {
     let text = finish_plan(10.0, 60.0, 3);
     assert!(text.contains("\"rank\""));
     let (tl, summary) = load(&text);
     assert!(summary.upgraded());
     let saved = serialize(&tl);
-    assert!(saved.contains("\"schema_version\": 3,"));
+    assert!(saved.contains("\"schema_version\": 5,"));
     assert!(!saved.contains("\"rank\""));
     let (again, second) = load(&saved);
     assert_eq!(second, UpgradeSummary::default());
@@ -852,8 +852,8 @@ fn g5_an_upgraded_plan_is_saved_as_version_3_without_ranks_and_reads_back_the_sa
 }
 
 #[test]
-fn g5_the_same_plan_written_as_version_3_loads_the_same_and_evaluates_the_same() {
-    // A plan the upgrade has nothing to change in: version 2 and version 3 agree
+fn g5_the_same_plan_written_as_version_5_loads_the_same_and_evaluates_the_same() {
+    // A plan the upgrade has nothing to change in: version 2 and version 5 agree
     // on the timeline and on every number.
     let mits = || {
         vec![
@@ -864,7 +864,7 @@ fn g5_the_same_plan_written_as_version_3_loads_the_same_and_evaluates_the_same()
     };
     let hits = [hit("raid", 20.0, 70_000.0, &[])];
     let old = open(&plan(2, 10.0, mits(), &hits));
-    let new = open(&plan(3, 10.0, mits(), &hits));
+    let new = open(&plan(5, 10.0, mits(), &hits));
     assert_eq!(old.summary, untouched());
     assert_eq!(new.summary, UpgradeSummary::default());
     assert_eq!(old.tl, new.tl);
@@ -894,9 +894,9 @@ fn assert_same_numbers(a: &TimelineEvaluation, b: &TimelineEvaluation) {
 
 /// The version-2 text with only its version changed: what the file would be had
 /// it been saved by this build, as long as the upgrade has nothing to change.
-fn as_version_3(v2: &str) -> String {
+fn as_current_version(v2: &str) -> String {
     let mut value: Value = serde_json::from_str(v2).expect("json");
-    value["schema_version"] = json!(3);
+    value["schema_version"] = json!(5);
     value.to_string()
 }
 
@@ -929,10 +929,10 @@ fn a_saved_plan_with_none_of_the_changed_entries_upgrades_without_loss() {
         );
     }
     assert_eq!(out.tl.boss_ability_instances.len(), 40);
-    assert_eq!(out.tl.schema_version, 3);
+    assert_eq!(out.tl.schema_version, 5);
 
-    // It is exactly the plan saved as version 3.
-    let new = open(&as_version_3(text));
+    // It is exactly the plan saved at the current version.
+    let new = open(&as_current_version(text));
     assert_eq!(out.tl, new.tl);
     assert_same_numbers(&out.eval, &new.eval);
     // Saving it and reading it back changes nothing further.
@@ -948,7 +948,7 @@ fn a_saved_plan_evaluates_with_only_the_changes_the_new_rules_make() {
     let out = open(include_str!("fixtures/v2_sample_plan.fftl"));
     // The Scholar's two Sacred Soil casts have no Aetherflow behind them. That is
     // the only conflict the new rules add, and it blocks nothing. (The unset
-    // targets are in the plan itself: the version-3 copy has the same ones.)
+    // targets are in the plan itself: the version-4 copy has the same ones.)
     let mut short = Vec::new();
     let mut unset_casts = Vec::new();
     let mut unset_hits = 0;
@@ -1163,8 +1163,8 @@ fn every_extra_saved_plan_opens_and_evaluates() {
         };
         let eval = evaluate_timeline(&tl, &lookup, &resources_for_job);
         if summary == untouched() {
-            // Nothing for the upgrade to change: the plan is its version-3 self.
-            let new = open(&as_version_3(&text));
+            // Nothing for the upgrade to change: the plan is its current-version self.
+            let new = open(&as_current_version(&text));
             assert_eq!(tl, new.tl, "{name}");
             assert_same_numbers(&eval, &new.eval);
         }

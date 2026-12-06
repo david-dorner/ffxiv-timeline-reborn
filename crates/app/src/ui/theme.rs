@@ -420,8 +420,6 @@ pub const SLOT_TOGGLE_BG: Token = tok_a(0x00000059, 0xffffff80);
 pub const SLOT_TOGGLE_BG_HOVER: Token = tok_a(0x0000008c, 0xffffffd9);
 /// See [`SLOT_TOGGLE_BG`].
 pub const SLOT_TOGGLE_BORDER: Token = tok_a(0xffffff26, 0x00000038);
-/// Hover wash of the small square add / remove buttons.
-pub const DANGER_WASH: Token = tok_a(0xe444442e, 0xd32f2f26);
 /// `#d33`: invalid border on HP fields.
 pub const DANGER: Token = tok(0xdd3333, 0xc62828);
 /// `#c66`: invalid border in modals.
@@ -438,16 +436,10 @@ pub const DANGER_QUIET_BORDER: Token = tok(0xc0504d, 0xc94a4a);
 pub const DANGER_QUIET_TEXT: Token = tok(0xee8888, 0xb3261e);
 /// Invalid text of the boss lane's Start / End fields.
 pub const DANGER_TEXT_BOSS: Token = tok(0xff8a8a, 0xb3261e);
-/// The job picker's clear-slot button: text and hover fill.
-pub const DANGER_TEXT_PINK: Token = tok(0xff88cc, 0xb3261e);
-/// See [`DANGER_TEXT_PINK`].
-pub const DANGER_BG_HOVER: Token = tok(0x4a2424, 0xf6d3d3);
 /// `#f0a9a9`: destructive button hover text.
 pub const DANGER_HOVER_TEXT: Token = tok(0xf0a9a9, 0xa32626);
 /// `#3a1f1f`: danger tinted background.
 pub const DANGER_BG: Token = tok(0x3a1f1f, 0xfbe5e5);
-/// `#844`: danger tinted border.
-pub const DANGER_BG_BORDER: Token = tok(0x884444, 0xdfa0a0);
 /// Wizard error border.
 pub const DANGER_ERROR_BORDER: Token = tok(0x6a2f2f, 0xe2a9a9);
 /// Wizard error text.
@@ -543,6 +535,10 @@ pub fn shadow_a(alpha: f32) -> Hsla {
 
 /// Toolbar toggle height.
 pub const TOGGLE_HEIGHT: f32 = 24.0;
+/// Height of regular controls (modals, forms, home and wizard).
+pub const CONTROL_HEIGHT_REGULAR: f32 = 28.0;
+/// Height of compact controls (toolbars, sidebars, inline rows, popovers).
+pub const CONTROL_HEIGHT_COMPACT: f32 = 24.0;
 /// Corner radius of buttons, panels and fields (3, 4, 5, 6 or 8).
 pub const RADIUS_SM: f32 = 3.0;
 /// 4px radius: form fields, menu items.
@@ -589,12 +585,6 @@ pub const GRID_PICKER_ITEM_HOVER: Token = tok(0x2f2f2f, 0xe9ecf0);
 pub const GRID_PICKER_REASON: Token = tok(0xcc9988, 0x9a4a2e);
 /// Keyboard-focus outline of a cell's add button.
 pub const GRID_CELL_ADD_FOCUS: Token = tok(0x666666, 0x7a828d);
-/// Add-row submit button: fill, border and hover fill.
-pub const ADDROW_SUBMIT_BG: Token = tok(0x2f5d8a, 0x2f6fb0);
-/// See [`ADDROW_SUBMIT_BG`].
-pub const ADDROW_SUBMIT_BORDER: Token = tok(0x3d6fa0, 0x245d99);
-/// See [`ADDROW_SUBMIT_BG`].
-pub const ADDROW_SUBMIT_HOVER: Token = tok(0x366aa0, 0x2a64a1);
 /// Row-size slider: thumb and filled track.
 pub const SLIDER_ACCENT: Token = tok(0x888888, 0x6b7480);
 /// Row-size slider unfilled track.
@@ -650,8 +640,6 @@ pub const TEXT_BRIGHT: Token = tok(0xeeeeee, 0x15181c);
 pub const TEXT_UNTARGETABLE: Token = tok(0xe0b34a, 0x8a6100);
 /// `#262626`: boss inspector mitigation row hover.
 pub const BG_ROW_HOVER: Token = tok(0x262626, 0xeceef2);
-/// `#ff8080`: child slot remove button hover text.
-pub const TEXT_REMOVE_HOVER: Token = tok(0xff8080, 0xc62828);
 /// `#c33`: conflicts badge.
 pub const BADGE_BG: Token = tok(0xcc3333, 0xcc3333);
 /// `#2a4`: conflicts badge fill when there are no conflicts.

@@ -22,6 +22,7 @@ pub mod scrollbar;
 pub mod share_image;
 pub mod shared;
 pub mod simple_grid;
+pub mod slider;
 pub mod snap;
 pub mod text;
 pub mod theme;

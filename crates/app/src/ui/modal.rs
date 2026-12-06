@@ -1,6 +1,5 @@
 //! The modal shell: the backdrop plus the panel shared by every modal (add-phase,
-//! clear-timeline, job-defaults, ability-colors, mit-lane, update-notice, help, share,
-//! image-export).
+//! clear-timeline, job-defaults, ability-colors, mit-lane, update-notice, help, share).
 //!
 //! Geometry:
 //!
@@ -10,12 +9,14 @@
 //!   with a `0.85rem` gap (`0.6rem` for the clear-timeline modal), width `min(W, 100%)`
 //!   with the per-modal W, optional max height as a fraction of the viewport with
 //!   vertical scrolling, no shadow;
-//! * title: 1rem bold, `#e0e0e0`, uppercase, `0.04em` letter spacing (the help modal:
-//!   1.1rem, not uppercase);
-//! * form actions: right-aligned row, `0.75rem` gap.
+//! * title: 1rem bold, `#e0e0e0`, uppercase, `0.04em` letter spacing, with the `×` close
+//!   button on the right (drawn by the shell for every modal that has a title and a close
+//!   handler);
+//! * form actions: right-aligned row, `0.5rem` gap, in the order link (Cancel),
+//!   secondary or danger buttons, primary button rightmost.
 //!
 //! Behaviour: a mouse press on the backdrop itself closes
-//! (a press inside the panel never does), Escape closes, and neither keyboard nor mouse
+//! (a press inside the panel never does), Escape always closes, and neither keyboard nor mouse
 //! reaches the screen behind: the backdrop occludes the mouse and Tab cycles inside the
 //! panel (`focus_trap` of the kit `Root`). The shell sets the key context `"Modal"`;
 //! bind global shortcuts with the context `"!Modal"` so they stop while a modal is open.
@@ -42,9 +43,9 @@ pub const MODAL_PRIORITY: usize = 100;
 /// How the title of the panel looks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TitleStyle {
-    /// 1rem, bold, uppercase, `0.04em` letter spacing (all modals but help).
+    /// 1rem, bold, uppercase, `0.04em` letter spacing.
     Caps,
-    /// The help modal's title: plain bold text at the given rem size (1.1).
+    /// Plain bold text at the given rem size (the home and wizard page titles).
     Plain(f32),
 }
 
@@ -82,12 +83,20 @@ pub fn modal_header(
     title: impl AsRef<str>,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    header_row(
+        id,
+        modal_title(window, title, TitleStyle::Caps),
+        Rc::new(on_close),
+    )
+}
+
+fn header_row(id: impl Into<ElementId>, title: AnyElement, on_close: CloseHandler) -> AnyElement {
     div()
         .flex()
         .flex_none()
         .items_center()
         .justify_between()
-        .child(modal_title(window, title, TitleStyle::Caps))
+        .child(title)
         .child(
             AppButton::new(id, ButtonLook::Kind(ButtonKind::CloseGlyph))
                 .label("\u{00d7}")
@@ -96,15 +105,39 @@ pub fn modal_header(
         .into_any_element()
 }
 
-/// Right-aligned row of form actions with the given gap in rem (0.75 default, 0.5 in
-/// the help modal).
-pub fn form_actions(gap_rem: f32, children: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+/// The header of a popover: the title in 0.72rem tracked capitals on the left, the
+/// `×` close button (`ButtonKind::CloseGlyph`) on the right.
+pub fn popover_header(
+    window: &Window,
+    id: impl Into<ElementId>,
+    title: impl AsRef<str>,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let title = div()
+        .flex_none()
+        .text_size(theme::rem(0.72))
+        .line_height(theme::line_height(0.0, 0.72))
+        .text_color(rgb_hex(theme::TEXT_LABEL))
+        .child(letter_spaced_upper(
+            window,
+            title,
+            0.04,
+            0.72,
+            gpui::FontWeight::NORMAL,
+        ))
+        .into_any_element();
+    header_row(id, title, Rc::new(on_close))
+}
+
+/// Right-aligned row of form actions with a fixed `0.5rem` gap. Order the children
+/// link (Cancel), secondary or danger buttons, primary button rightmost.
+pub fn form_actions(children: impl IntoIterator<Item = AnyElement>) -> AnyElement {
     div()
         .flex()
         .flex_none()
         .justify_end()
         .items_center()
-        .gap(theme::rem(gap_rem))
+        .gap(theme::rem(0.5))
         .children(children)
         .into_any_element()
 }
@@ -142,7 +175,6 @@ pub struct Modal {
     children: Vec<AnyElement>,
     on_close: Option<CloseHandler>,
     closable: bool,
-    escape_closes: bool,
     panel_scrolls: bool,
 }
 
@@ -159,20 +191,19 @@ impl Modal {
             children: Vec::new(),
             on_close: None,
             closable: true,
-            escape_closes: true,
             panel_scrolls: true,
         }
     }
 
-    /// The title (uppercase 1rem). Use [`Modal::title_plain`] for the help modal.
+    /// The title (uppercase 1rem) with the `×` close button when the modal can close.
     pub fn title(mut self, text: impl Into<SharedString>) -> Self {
         self.title = Some((text.into(), TitleStyle::Caps));
         self
     }
 
-    pub fn title_plain(mut self, text: impl Into<SharedString>, rem: f32) -> Self {
-        self.title = Some((text.into(), TitleStyle::Plain(rem)));
-        self
+    /// The same as [`Modal::title`]; every modal title is uppercase.
+    pub fn title_plain(self, text: impl Into<SharedString>) -> Self {
+        self.title(text)
     }
 
     /// Maximum panel height as a fraction of the viewport, with vertical scrolling
@@ -187,13 +218,6 @@ impl Modal {
     pub fn max_height_fraction_clipped(mut self, fraction: f32) -> Self {
         self.max_height_fraction = Some(fraction);
         self.panel_scrolls = false;
-        self
-    }
-
-    /// `false` for modals that Escape does not close (the help modals);
-    /// a press on the backdrop still closes.
-    pub fn escape_closes(mut self, escape_closes: bool) -> Self {
-        self.escape_closes = escape_closes;
         self
     }
 
@@ -249,6 +273,8 @@ impl RenderOnce for Modal {
         }
 
         let on_close = self.on_close.filter(|_| self.closable);
+        let header_close = on_close.clone();
+        let close_id = (self.id.clone(), "close");
         let viewport = window.viewport_size();
         let panel = div()
             .id((self.id.clone(), "panel"))
@@ -269,7 +295,11 @@ impl RenderOnce for Modal {
                 d.max_h(viewport.height * fraction)
             })
             .when_some(self.title, |d, (text, style)| {
-                d.child(modal_title(window, text, style))
+                let title = modal_title(window, text, style);
+                d.child(match header_close {
+                    Some(close) => header_row(close_id, title, close),
+                    None => title,
+                })
             })
             .children(self.children);
         // Vertical scrolling of the panel.
@@ -292,7 +322,7 @@ impl RenderOnce for Modal {
             .child(panel)
             .focus_trap((self.id.clone(), "focus-trap"), &handle);
 
-        let escape = on_close.clone().filter(|_| self.escape_closes);
+        let escape = on_close.clone();
         let backdrop_press = on_close;
         deferred(
             div()

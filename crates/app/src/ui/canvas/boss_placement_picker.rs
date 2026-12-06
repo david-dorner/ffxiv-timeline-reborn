@@ -5,30 +5,38 @@
 //! listener is a window-level capture-phase hook installed while the picker paints, so the
 //! press still reaches whatever is underneath.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    canvas, div, point, prelude::*, px, App, BoxShadow, DispatchPhase, FontWeight, IntoElement,
-    MouseDownEvent, RenderOnce, SharedString, Window,
+    canvas, div, point, prelude::*, px, App, Bounds, BoxShadow, DispatchPhase, FontWeight,
+    IntoElement, MouseDownEvent, Pixels, RenderOnce, SharedString, Window,
 };
 
-use ffxiv_timeline_core::{domain::types::BossAbilityType, logic::number_format::to_locale_string};
+use ffxiv_timeline_core::{
+    domain::{
+        boss_ability_name::{display_name, AliasDisplay},
+        types::BossAbilityType,
+    },
+    logic::number_format::to_locale_string,
+};
 
 use super::palette::picker;
 use crate::ui::{
-    buttons::ButtonKind,
-    controls::{AppButton, ButtonLook},
     focus::{focus_ring_shadows, focus_ring_style},
+    modal::popover_header,
     shared::{ValueCallback, WindowCallback},
-    text::letter_spaced_upper,
     theme::{self, rgb_hex},
 };
 
 #[derive(IntoElement)]
 pub struct BossPlacementPicker {
     pub types: Vec<BossAbilityType>,
+    pub alias_display: AliasDisplay,
     pub on_pick: ValueCallback<String>,
     pub on_close: WindowCallback,
+    /// Receives the picker's window bounds on every paint, so the canvas can leave wheel
+    /// events over it alone.
+    pub bounds_cell: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
 }
 
 impl BossPlacementPicker {
@@ -39,9 +47,21 @@ impl BossPlacementPicker {
     ) -> Self {
         Self {
             types,
+            alias_display: AliasDisplay::default(),
             on_pick: Rc::new(on_pick),
             on_close: Rc::new(on_close),
+            bounds_cell: None,
         }
+    }
+
+    pub fn alias_display(mut self, alias_display: AliasDisplay) -> Self {
+        self.alias_display = alias_display;
+        self
+    }
+
+    pub fn record_bounds(mut self, cell: Rc<Cell<Option<Bounds<Pixels>>>>) -> Self {
+        self.bounds_cell = Some(cell);
+        self
     }
 }
 
@@ -68,31 +88,13 @@ fn meta(t: &BossAbilityType) -> String {
 impl RenderOnce for BossPlacementPicker {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let on_close = self.on_close.clone();
-        let header = div()
-            .flex()
-            .justify_between()
-            .items_center()
-            .text_size(theme::rem(0.72))
-            .line_height(theme::line_height(0.0, 0.72))
-            .text_color(rgb_hex(picker::HEADER_TEXT))
-            .child(letter_spaced_upper(
-                window,
-                "Pick ability",
-                0.04,
-                0.72,
-                FontWeight::NORMAL,
-            ))
-            .child(
-                AppButton::new(
-                    "boss-placement-picker-close",
-                    ButtonLook::Kind(ButtonKind::CloseGlyphTiny),
-                )
-                .label("×")
-                .on_click({
-                    let on_close = self.on_close.clone();
-                    move |_, window, cx| on_close(window, cx)
-                }),
-            );
+        let bounds_cell = self.bounds_cell.clone();
+        // Keeps the last item reachable in a short window.
+        let list_max_h = (f32::from(window.viewport_size().height) - 140.0).clamp(80.0, 280.0);
+        let header = popover_header(window, "boss-placement-picker-close", "Pick ability", {
+            let on_close = self.on_close.clone();
+            move |window, cx| on_close(window, cx)
+        });
 
         let body = if self.types.is_empty() {
             div()
@@ -110,10 +112,10 @@ impl RenderOnce for BossPlacementPicker {
                 .flex()
                 .flex_col()
                 .gap(theme::rem(0.2))
-                .max_h(px(280.0))
+                .max_h(px(list_max_h))
                 .overflow_y_scroll();
             for t in &self.types {
-                list = list.child(item(t, &self.on_pick, window, cx));
+                list = list.child(item(t, self.alias_display, &self.on_pick, window, cx));
             }
             list.into_any_element()
         };
@@ -141,12 +143,15 @@ impl RenderOnce for BossPlacementPicker {
                 inset: false,
             }])
             .text_color(rgb_hex(theme::TEXT))
-            // The track's pointer area must not see presses meant for the picker.
-            .block_mouse_except_scroll()
+            // Nothing behind the picker sees its presses or wheel; its own list still scrolls.
+            .occlude()
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
+                        if let Some(cell) = &bounds_cell {
+                            cell.set(Some(bounds));
+                        }
                         let on_close_mouse = on_close.clone();
                         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture && !bounds.contains(&ev.position) {
@@ -166,6 +171,7 @@ impl RenderOnce for BossPlacementPicker {
 /// A picker item: name over meta, a full-width button.
 fn item(
     t: &BossAbilityType,
+    alias_display: AliasDisplay,
     on_pick: &ValueCallback<String>,
     window: &mut Window,
     cx: &mut App,
@@ -219,7 +225,11 @@ fn item(
                 .text_size(theme::rem(0.8))
                 .line_height(theme::line_height(0.0, 0.8))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(SharedString::from(t.name.clone())),
+                .child(SharedString::from(display_name(
+                    &t.name,
+                    t.alias.as_deref(),
+                    alias_display,
+                ))),
         )
         .child(
             div()

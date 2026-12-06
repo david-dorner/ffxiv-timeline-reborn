@@ -10,7 +10,7 @@ use gpui::{div, prelude::*, Context, IntoElement, Render, SharedString, Subscrip
 use crate::{
     app::file_ops,
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
         modal::{form_actions, Modal},
         shared::observe_state,
@@ -55,31 +55,28 @@ impl Render for UnsavedChangesModal {
                     .italic()
                     .child("Save them to the file, or discard them."),
             )
-            .child(form_actions(
-                0.75,
-                [
-                    AppButton::new(
-                        "unsaved-changes-cancel",
-                        ButtonLook::Kind(ButtonKind::LinkButton),
-                    )
-                    .label("Cancel")
-                    .on_click(|_, _, cx| file_ops::cancel_leave(cx))
-                    .into_any_element(),
-                    AppButton::new(
-                        "unsaved-changes-discard",
-                        ButtonLook::Kind(ButtonKind::DangerConfirm),
-                    )
-                    .label("Discard Changes")
-                    .on_click(|_, window, cx| file_ops::discard_and_leave(window, cx))
-                    .into_any_element(),
-                    AppButton::new(
-                        "unsaved-changes-save",
-                        ButtonLook::Kind(ButtonKind::FormPrimary),
-                    )
-                    .label("Save")
-                    .on_click(|_, window, cx| file_ops::save_and_leave(window, cx))
-                    .into_any_element(),
-                ],
-            ))
+            .child(form_actions([
+                AppButton::new(
+                    "unsaved-changes-cancel",
+                    ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
+                )
+                .label("Cancel")
+                .on_click(|_, _, cx| file_ops::cancel_leave(cx))
+                .into_any_element(),
+                AppButton::new(
+                    "unsaved-changes-discard",
+                    ButtonLook::Kind(ButtonKind::Danger(ButtonSize::Regular)),
+                )
+                .label("Discard changes")
+                .on_click(|_, window, cx| file_ops::discard_and_leave(window, cx))
+                .into_any_element(),
+                AppButton::new(
+                    "unsaved-changes-save",
+                    ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)),
+                )
+                .label("Save")
+                .on_click(|_, window, cx| file_ops::save_and_leave(window, cx))
+                .into_any_element(),
+            ]))
     }
 }

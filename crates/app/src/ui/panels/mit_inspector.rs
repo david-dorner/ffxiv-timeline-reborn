@@ -9,19 +9,14 @@
 //! / `target_or_self`), the Hold duration field (held abilities), the controls that edit an
 //! instance's overrides (amount to spend, assume critical heal, applies to, ends early at) and
 //! the Children list (parent types with gated children).
-//! [`SquareButton`] is the shared 20/22px bordered glyph button.
 
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, App, ClickEvent, Context, Div, ElementId, Entity,
-    FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, PathBuilder, Render, SharedString,
-    Subscription, Window,
+    canvas, div, point, prelude::*, px, App, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    IntoElement, KeyDownEvent, PathBuilder, Render, SharedString, Subscription, Window,
 };
-use gpui_component::{
-    input::{Input, InputEvent, InputState},
-    tooltip::Tooltip,
-};
+use gpui_component::input::{Input, InputEvent, InputState};
 
 use ffxiv_timeline_core::{
     data::{
@@ -57,10 +52,10 @@ use ffxiv_timeline_core::{
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         canvas::palette::{bar, CanvasPalette, LanePalette},
         checkbox::Checkbox,
-        controls::{AppButton, ButtonLook},
+        controls::{delete_glyph, AppButton, ButtonLook},
         fields::{DraftEvent, FieldLook, NumberField, TimecodeField},
         focus,
         panels::{
@@ -70,108 +65,9 @@ use crate::{
         shared::{job_ink, observe_state, section_heading, JobIcon},
         text::letter_spaced_upper,
         theme::{self, rgb_hex, rgba_hex},
-        toggle::ToolbarToggle,
+        toggle::{Segmented, ToolbarToggle},
     },
 };
-
-// ─── SquareButton ────────────────────────────────────────────────────────────
-
-type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-
-/// Colours of one state of a [`SquareButton`].
-#[derive(Clone, Copy)]
-pub(super) struct SquareSkin {
-    pub bg: Hsla,
-    pub border: Hsla,
-    pub fg: Hsla,
-}
-
-/// A fixed-size bordered glyph button with a hover skin: radius 3, line height of one em,
-/// no padding, pointer cursor, focus ring on keyboard focus.
-#[derive(IntoElement)]
-pub(super) struct SquareButton {
-    id: ElementId,
-    size: f32,
-    glyph: &'static str,
-    font_rem: f32,
-    rest: SquareSkin,
-    hover: SquareSkin,
-    tooltip: SharedString,
-    on_click: ClickHandler,
-}
-
-impl SquareButton {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: impl Into<ElementId>,
-        size: f32,
-        glyph: &'static str,
-        font_rem: f32,
-        rest: SquareSkin,
-        hover: SquareSkin,
-        tooltip: impl Into<SharedString>,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            size,
-            glyph,
-            font_rem,
-            rest,
-            hover,
-            tooltip: tooltip.into(),
-            on_click: Rc::new(on_click),
-        }
-    }
-}
-
-impl RenderOnce for SquareButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let hovered = window.use_keyed_state((self.id.clone(), "hover"), cx, |_, _| false);
-        let focus: FocusHandle = window
-            .use_keyed_state((self.id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
-            .read(cx)
-            .clone();
-        let skin = if *hovered.read(cx) {
-            self.hover
-        } else {
-            self.rest
-        };
-        let ring = focus.is_focused(window) && window.last_input_was_keyboard();
-        let tooltip = self.tooltip;
-        let on_click = self.on_click;
-        div()
-            .id(self.id)
-            .track_focus(&focus.tab_stop(true))
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .w(px(self.size))
-            .h(px(self.size))
-            .rounded(px(theme::RADIUS_SM))
-            .border_1()
-            .border_color(skin.border)
-            .bg(skin.bg)
-            .text_color(skin.fg)
-            .text_size(theme::rem(self.font_rem))
-            .line_height(theme::line_height(1.0, self.font_rem))
-            .cursor_pointer()
-            .on_hover(move |h, _, cx| {
-                hovered.update(cx, |v, cx| {
-                    if *v != *h {
-                        *v = *h;
-                        cx.notify();
-                    }
-                });
-            })
-            .on_click(move |e, w, cx| on_click(e, w, cx))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .when(ring, |d| d.child(focus::focus_ring(theme::RADIUS_SM)))
-            .child(self.glyph)
-    }
-}
 
 // ─── The panel ───────────────────────────────────────────────────────────────
 
@@ -258,7 +154,7 @@ impl Render for MitInspectorPanel {
         let state = self.state.clone();
         let close = AppButton::new(
             "mit-inspector-close",
-            ButtonLook::Kind(ButtonKind::CloseGlyphSmall),
+            ButtonLook::Kind(ButtonKind::CloseGlyph),
         )
         .label("×")
         .tooltip("Deselect")
@@ -545,7 +441,7 @@ impl Render for MitInspectorPanel {
             let next = next_cast_again_sec(&placement, row, mit.effect_time, lane_duration_sec);
             let button = AppButton::new(
                 "mit-inspector-cast-again",
-                ButtonLook::Kind(ButtonKind::AddPlacementToggle),
+                ButtonLook::Kind(ButtonKind::DashedAdd),
             )
             .label(match next {
                 Some(t) => format!("+ Cast again at {}", seconds_to_timecode(t)),
@@ -698,11 +594,16 @@ impl MitInspectorPanel {
         let panel = cx.entity();
         let limited = applies.limited;
 
-        let everyone = {
-            let (state, panel, mit_id) = (self.state.clone(), panel.clone(), mit.id.clone());
-            ToolbarToggle::new("mit-inspector-applies-everyone", "Everyone")
-                .selected(!shown)
-                .on_click(move |_, _, cx| {
+        let segmented = {
+            let (state, mit_id) = (self.state.clone(), mit.id.clone());
+            let panel = panel.clone();
+            Segmented::new(
+                "mit-inspector-applies",
+                ["Everyone", "Only selected"],
+                usize::from(shown),
+            )
+            .on_select(move |index, _, cx| {
+                if index == 0 {
                     panel.update(cx, |p, cx| {
                         p.limit_open = None;
                         cx.notify();
@@ -710,18 +611,13 @@ impl MitInspectorPanel {
                     if limited {
                         set_only_slots(&state, &mit_id, None, cx);
                     }
-                })
-        };
-        let only_selected = {
-            let (panel, mit_id) = (panel.clone(), mit.id.clone());
-            ToolbarToggle::new("mit-inspector-applies-only", "Only selected")
-                .selected(shown)
-                .on_click(move |_, _, cx| {
+                } else {
                     panel.update(cx, |p, cx| {
                         p.limit_open = Some(mit_id.clone());
                         cx.notify();
                     });
-                })
+                }
+            })
         };
 
         let picker = shown.then(|| {
@@ -788,8 +684,7 @@ impl MitInspectorPanel {
                         FontWeight::NORMAL,
                         theme::TEXT_CAPTION,
                     ))
-                    .child(everyone)
-                    .child(only_selected)
+                    .child(segmented)
                     .children((!shown).then(|| {
                         div()
                             .text_color(rgb_hex(theme::TEXT_MUTED))
@@ -907,26 +802,6 @@ fn with_context<R>(
 
 // ─── Children ────────────────────────────────────────────────────────────────
 
-fn square_skins(
-    rest_bg: Hsla,
-    hover_bg: Hsla,
-    hover_border: Hsla,
-    hover_fg: Hsla,
-) -> (SquareSkin, SquareSkin) {
-    (
-        SquareSkin {
-            bg: rest_bg,
-            border: rgb_hex(theme::BORDER_FIELD),
-            fg: rgb_hex(theme::TEXT_LABEL),
-        },
-        SquareSkin {
-            bg: hover_bg,
-            border: hover_border,
-            fg: hover_fg,
-        },
-    )
-}
-
 /// One row per charge of one gated child type of the selected parent.
 fn child_slot_list(
     state: &Entity<AppState>,
@@ -989,12 +864,6 @@ fn child_slot_list(
             Some(inst) => {
                 let active_end = inst.effect_time + child_type.duration_seconds;
                 let inst_id = inst.id.clone();
-                let (rest, hover) = square_skins(
-                    gpui::transparent_black(),
-                    theme::rgba_hex(theme::DANGER_WASH),
-                    rgb_hex(theme::DANGER_DENSE),
-                    rgb_hex(theme::TEXT_REMOVE_HOVER),
-                );
                 li.text_color(rgb_hex(theme::TEXT_TOGGLE))
                     .child(div().min_w_0().truncate().child(label))
                     .child(
@@ -1020,32 +889,28 @@ fn child_slot_list(
                                 )),
                         )
                     })
-                    .child(div().flex_none().ml_auto().child(SquareButton::new(
-                        row_id,
-                        20.0,
-                        "×",
-                        0.85,
-                        rest,
-                        hover,
-                        "Remove this child",
-                        move |_, _, cx| {
-                            state.update(cx, |s, cx| {
-                                s.edit(cx, |store, _| store.remove_mitigation_instance(&inst_id));
-                            });
-                        },
-                    )))
+                    .child(div().flex_none().ml_auto().child(
+                        delete_glyph(row_id).tooltip("Remove this child").on_click(
+                            move |_, _, cx| {
+                                state.update(cx, |s, cx| {
+                                    s.edit(cx, |store, _| {
+                                        store.remove_mitigation_instance(&inst_id)
+                                    });
+                                });
+                            },
+                        ),
+                    ))
                     .into_any_element()
             }
             None => {
                 let time = add_time(row);
-                let button =
-                    AppButton::new(row_id, ButtonLook::Kind(ButtonKind::AddPlacementToggle))
-                        .label(format!("+ Add {label}"))
-                        .disabled(time.is_none())
-                        .tooltip(match time {
-                            Some(t) => format!("Adds it at {}", seconds_to_timecode(t)),
-                            None => "No room for it in the cast's window".to_string(),
-                        });
+                let button = AppButton::new(row_id, ButtonLook::Kind(ButtonKind::DashedAdd))
+                    .label(format!("+ Add {label}"))
+                    .disabled(time.is_none())
+                    .tooltip(match time {
+                        Some(t) => format!("Adds it at {}", seconds_to_timecode(t)),
+                        None => "No room for it in the cast's window".to_string(),
+                    });
                 match time {
                     Some(effect_time) => {
                         let input = MitInstanceInput {
@@ -1444,10 +1309,9 @@ impl Render for EndsEarlyField {
                         d.child(
                             AppButton::new(
                                 "mit-inspector-ends-early-reset",
-                                ButtonLook::Kind(ButtonKind::LinkButton),
+                                ButtonLook::Kind(ButtonKind::Link(ButtonSize::Compact)),
                             )
                             .label("Reset")
-                            .size_rem(0.72)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |this, cx| this.commit(None, cx)).ok();
                             }),

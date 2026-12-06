@@ -15,11 +15,13 @@ use gpui::{
 use ffxiv_timeline_core::{
     data::mit_library::get_mit_by_id,
     domain::{
+        boss_ability_name::display_name,
         coverage::{hit_lands_on, mit_interacts_with_hit, resolve_hit},
+        hit_series::flat_hits,
         mit_windows::resolved_presence_seconds,
-        phases::phase_ordinal_for,
-        tank_buster::tank_buster_summary,
-        types::{format_mit_magnitude, MitigationInstance, MitigationType},
+        phases::phase_label_for,
+        tank_buster::{hit_series, tank_buster_summary},
+        types::{effective_type, format_mit_magnitude, MitigationInstance, MitigationType},
     },
     logic::{
         number_format::to_locale_string, target_picker::slot_label,
@@ -77,11 +79,9 @@ impl Render for BossInspectorPanel {
         else {
             return empty();
         };
-        let Some(inst) = timeline
-            .boss_ability_instances
-            .iter()
-            .find(|b| b.id == selected.id)
-        else {
+        // A selected child hit of a series reads as its own flat hit.
+        let hits = flat_hits(&timeline.boss_ability_instances);
+        let Some(inst) = hits.iter().find(|b| b.id == selected.id) else {
             return empty();
         };
         let Some(ty) = timeline
@@ -93,12 +93,19 @@ impl Render for BossInspectorPanel {
         };
         let roster = &timeline.roster;
 
+        // Everything below reads this placement's own values.
+        let effective = effective_type(inst, ty);
+        let ty = &*effective;
         let hit = resolve_hit(inst, ty, roster);
-        let ordinal = phase_ordinal_for(inst.effect_time, &timeline.phases);
+        let label = phase_label_for(inst.effect_time, &timeline.phases);
         let display_name = format!(
             "{}{}",
-            ordinal.map_or(String::new(), |o| format!("P{o}: ")),
-            ty.name
+            label.map_or(String::new(), |l| format!("{}: ", l.prefix())),
+            display_name(
+                &ty.name,
+                ty.alias.as_deref(),
+                app.app_settings().alias_display
+            )
         );
         let description = ty
             .description
@@ -139,7 +146,7 @@ impl Render for BossInspectorPanel {
         let state = self.state.clone();
         let close = AppButton::new(
             "boss-inspector-close",
-            ButtonLook::Kind(ButtonKind::CloseGlyphSmall),
+            ButtonLook::Kind(ButtonKind::CloseGlyph),
         )
         .label("×")
         .tooltip("Deselect")
@@ -201,6 +208,16 @@ impl Render for BossInspectorPanel {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(text)
         });
+        // A regular ability that lands several hits per placement (a buster says so itself).
+        let hits_line = hit_series(ty)
+            .filter(|_| ty.tank_buster.is_none())
+            .map(|(hits, _)| {
+                div()
+                    .text_color(rgb_hex(theme::TEXT_SUBTLE))
+                    .text_size(theme::rem(0.72))
+                    .line_height(theme::line_height(0.0, 0.72))
+                    .child(format!("{hits} hits"))
+            });
         let badge = (!ty.boss_targetable).then(|| {
             div()
                 .id("boss-inspector-badge")
@@ -231,6 +248,7 @@ impl Render for BossInspectorPanel {
             .child(name_row)
             .child(trio)
             .children(tank_line)
+            .children(hits_line)
             .children(badge)
             .children(desc);
 

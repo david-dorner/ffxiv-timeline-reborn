@@ -18,6 +18,7 @@ use ffxiv_timeline_core::data::mit_library::{
     get_gated_children_of, get_mit_by_id, get_mits_for_job, statuses,
 };
 use ffxiv_timeline_core::data::resources::resources_for_job;
+use ffxiv_timeline_core::domain::boss_ability_name::AliasDisplay;
 use ffxiv_timeline_core::domain::cast_resolution::CastResolution;
 use ffxiv_timeline_core::domain::conflicts::detect_conflicts;
 use ffxiv_timeline_core::domain::damage::{
@@ -145,6 +146,8 @@ fn build_fixture(seed: u64, jobs: [Job; 8], shape: Shape) -> TimelineFile {
             boss_targetable: rng.below(10) != 0,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         });
     }
     for _ in 0..n_hits {
@@ -174,6 +177,9 @@ fn build_fixture(seed: u64, jobs: [Job; 8], shape: Shape) -> TimelineFile {
             target_slot_ids: targets,
             no_full_heal_slot_ids: no_full_heal,
             observed_damage: Vec::new(),
+            overrides: Default::default(),
+            label: None,
+            series: None,
         });
     }
     let by_job: Vec<Vec<&'static MitigationType>> = jobs
@@ -229,6 +235,7 @@ fn build_fixture(seed: u64, jobs: [Job; 8], shape: Shape) -> TimelineFile {
             id: rng.id(),
             start_time: (fight_sec / n_phases as f64 * i as f64).floor(),
             name: format!("Phase {}", i + 1),
+            kind: Default::default(),
         });
     }
     tl
@@ -711,7 +718,15 @@ fn bench_logic(b: &Bench, label: &str, tl: &TimelineFile) {
     let insts = &tl.boss_ability_instances;
     b.run(&format!("logic/{label}/pack_boss_labels"), || {
         let prefixes = boss_lane::phase_prefix_by_id(insts, &tl.phases);
-        let r = boss_lane::pack_boss_labels(insts, types, &prefixes, 20.0, 0.0, 36_000.0);
+        let r = boss_lane::pack_boss_labels(
+            insts,
+            types,
+            &prefixes,
+            20.0,
+            0.0,
+            36_000.0,
+            AliasDisplay::default(),
+        );
         let mut h = Fnv::new();
         h.bytes(&(r.row_count as u64).to_le_bytes());
         let mut keys: Vec<_> = r.row_by_instance_id.iter().collect();
@@ -1013,6 +1028,8 @@ fn barrier_fixture() -> (TimelineFile, Vec<MitigationType>) {
             boss_targetable: true,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         },
         BossAbilityType {
             id: "buster".to_string(),
@@ -1023,6 +1040,8 @@ fn barrier_fixture() -> (TimelineFile, Vec<MitigationType>) {
             boss_targetable: true,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         },
     ];
     let mut t = 1.0;
@@ -1035,6 +1054,9 @@ fn barrier_fixture() -> (TimelineFile, Vec<MitigationType>) {
             target_slot_ids: Vec::new(),
             no_full_heal_slot_ids: Vec::new(),
             observed_damage: Vec::new(),
+            overrides: Default::default(),
+            label: None,
+            series: None,
         });
         if t % 5.0 == 0.0 {
             tl.boss_ability_instances.push(BossAbilityInstance {
@@ -1044,6 +1066,9 @@ fn barrier_fixture() -> (TimelineFile, Vec<MitigationType>) {
                 target_slot_ids: vec!["slot-0".to_string()],
                 no_full_heal_slot_ids: Vec::new(),
                 observed_damage: Vec::new(),
+                overrides: Default::default(),
+                label: None,
+                series: None,
             });
         }
         t += 1.0;
@@ -1205,6 +1230,8 @@ fn cast_effects_fixture() -> (TimelineFile, Vec<MitigationType>) {
         boss_targetable: true,
         tank_buster: None,
         description: None,
+        alias: None,
+        multi_hit: None,
     });
     let fight_sec = tl.metadata.fight_duration_sec;
     let mut t = 44.0;
@@ -1216,6 +1243,9 @@ fn cast_effects_fixture() -> (TimelineFile, Vec<MitigationType>) {
             target_slot_ids: vec!["slot-1".to_string()],
             no_full_heal_slot_ids: Vec::new(),
             observed_damage: Vec::new(),
+            overrides: Default::default(),
+            label: None,
+            series: None,
         });
         t += 45.0;
     }

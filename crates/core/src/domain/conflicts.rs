@@ -5,9 +5,11 @@ use std::collections::{HashMap, HashSet};
 
 use super::cast_resolution::{resolve_casts, CastBlock, CastResolution};
 use super::damage::{state_active_seconds, MitInstanceState, MitTypeLookup};
+use super::hit_series::hits_of;
 use super::targeting::{targeting_for_boss, targeting_for_mit};
 use super::types::{
-    BossAbilityInstance, BossAbilityType, JobOrUnset, MitigationInstance, PlayerSlot, Roster,
+    effective_type, BossAbilityInstance, BossAbilityType, JobOrUnset, MitigationInstance,
+    PlayerSlot, Roster,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,7 +239,17 @@ pub fn structural_conflicts(
         let Some(ty) = boss_type_by_id.get(inst.type_id.as_str()) else {
             continue;
         };
-        if !targeting_for_boss(inst, ty).is_complete {
+        // One conflict per placement, raised when any of its hits lacks a target.
+        // Conflict messages always use the official ability name, whatever the alias setting.
+        let incomplete = |hit: &BossAbilityInstance| {
+            !targeting_for_boss(hit, &effective_type(hit, ty)).is_complete
+        };
+        let unset = if inst.series.is_some() {
+            hits_of(inst).iter().any(incomplete)
+        } else {
+            incomplete(inst)
+        };
+        if unset {
             conflicts.push(Conflict::UnsetTargetBossAbility {
                 boss_instance_id: inst.id.clone(),
                 message: format!("{} needs a target picked", ty.name),
@@ -614,6 +626,8 @@ mod tests {
             boss_targetable: true,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         }
     }
 
@@ -677,6 +691,25 @@ mod tests {
         );
         assert_eq!(conflicts.len(), 1);
         assert_boss_unset(&conflicts[0], "b1");
+    }
+
+    #[test]
+    fn a_pattern_override_makes_a_raidwide_placement_need_a_target() {
+        let types: [MitigationType; 1] = [rampart()];
+        let lookup = lookup_in!(&types);
+        let plain = bi("b1", "type-rw", 30.0, &[]);
+        let mut changed = bi("b2", "type-rw", 40.0, &[]);
+        changed.overrides.target_pattern = Some(TargetPattern::Targeted);
+        let conflicts = detect_conflicts(
+            &[],
+            &lookup,
+            &standard_roster(),
+            &[plain, changed],
+            &boss_types(),
+            &no_states(),
+        );
+        assert_eq!(conflicts.len(), 1);
+        assert_boss_unset(&conflicts[0], "b2");
     }
 
     #[test]

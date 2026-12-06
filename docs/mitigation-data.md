@@ -580,7 +580,7 @@ Grassa is skipped when it is created together with Coat if Coat is known to be a
 
 **Deployment Tactics** takes the target's own Galvanize shield (from the Scholar's Adloquium or Concitation) over: what is left of it goes on all eight players, for the time it has left. The timer is not refreshed, so a Deployment Tactics with 10s of the shield left gives everyone 10s.
 
-- On the timeline the shield ends on the Adloquium bar at that second and continues on the Deployment Tactics bar.
+- On the timeline the shield ends on the Adloquium bar at that second and continues on the Deployment Tactics bar. In the Simple view and exports the Deployment Tactics is a badge on the Adloquium, whose chip lasts as long as the spread shield.
 - A critical Adloquium's Catalyze shield stays on the Adloquium bar; only Galvanize moves.
 - The copies meet the shields already standing on each player like any new shield (a standing Eukrasian shield is not replaced by it).
 - With no Galvanize of the Scholar's on the target, the cast does nothing and is flagged as a conflict.
@@ -609,6 +609,55 @@ it came before.
 | Zoe (SGE) | 30s | Eukrasian Diagnosis, Eukrasian Prognosis II, Pneuma | its healing is 50% larger |
 
 A prime is used up by the first cast it applies to inside its window.
+
+#### Modifier casts in Simple view and exports
+
+In the Simple view, the image export and the Discord share, a prime that a cast used up has no entry of its own: it shows as a small badge on that cast (the share adds "(+Zoe)" to its name). Clicking the badge selects the prime. Zoe used by Pneuma shows nothing, because Pneuma has no shield and these views do not show healing. A prime that nothing used is listed once, on the first hit of its window, marked "not used by a cast". The canvas still shows every prime as its own bar.
+
+Deployment Tactics shows the same way: a badge on the Adloquium or Concitation whose Galvanize it took over (the latest cast of the same Scholar on the same target whose window is open). That chip then stays for as long as the spread shield does, and carries Recitation's badge as well when both apply. A Deployment Tactics with no Galvanize to take over keeps a chip of its own. Every other skill that changes a cast keeps its own chip:
+
+| Skill | In Simple view and exports |
+| --- | --- |
+| Zoe, Recitation, Emergency Tactics | Modifier badge on the cast that used it |
+| Deployment Tactics | Modifier badge on the Adloquium / Concitation it took the shield from; own chip when there is none |
+| Neutral Sect, Divine Caress, Krasis, Fey Illumination | Own chip (they add a buff or a status, not a prime) |
+| Dissipation, Seraphism | Own chip (utility entries, combat only) |
+
+### Group mitigation view
+
+The "Group mitigation only" filter decides per skill, and then per cast.
+
+**Per skill** (which lanes and casts count as group mitigation). A skill counts when it reaches someone other than its caster and reduces damage (a percentage, a shield, an invulnerability or a spread shield) or anchors a party-wide window, and the following are added or removed by hand:
+
+| Job | Counts as group mitigation | Does not |
+| --- | --- | --- |
+| PLD | Reprisal, Divine Veil, Passage of Arms, Tank LB3 (LB2 and LB1 start hidden) | Rampart, Guardian, Bulwark, Holy Sheltron, Intervention, Hallowed Ground |
+| WAR | Nascent Flash, Reprisal, Shake It Off, Tank LB3 | Rampart, Damnation, Thrill of Battle, Equilibrium, Bloodwhetting, Holmgang |
+| DRK | The Blackest Night, Oblation, Reprisal, Dark Missionary, Tank LB3 | Rampart, Shadowed Vigil, Dark Mind, Living Dead |
+| GNB | Heart of Corundum, Reprisal, Heart of Light, Tank LB3 | Rampart, Great Nebula, Camouflage, Aurora, Superbolide |
+| WHM | Plenary Indulgence, Temperance, Liturgy of the Bell, Asylum | Afflatus skills, Aquaveil, Divine Benison, Assize, Tetragrammaton, Benediction |
+| SCH | Concitation, Adloquium, Sacred Soil, Fey Illumination, Summon Seraph, Expedient, Seraphism, Protraction, Recitation, Deployment Tactics | Energy Drain, Aetherflow, Dissipation, Indomitability, Lustrate, Excogitation, Whispering Dawn, Fey Blessing, Fey Union, Emergency Tactics |
+| AST | Helios Conjunction, Aspected Benefic, Celestial Opposition, Collective Unconscious, Neutral Sect, Macrocosmos | Draw, The Spire, The Bole, The Arrow, The Ewer, Earthly Star, Horoscope, Exaltation, Celestial Intersection, Essential Dignity, Helios |
+| SGE | Eukrasian Prognosis II, Eukrasian Diagnosis, Physis II, Kerachole, Holos, Panhaima, Philosophia, Zoe | Rhizomata, Pepsis, Haima, Pneuma, Ixochole, Taurochole, Krasis, Druochole |
+| MNK | Feint, Riddle of Earth, Mantra | |
+| DRG, SAM, RPR, VPR | Feint | Tengentsu (SAM), Arcane Crest (RPR) |
+| NIN | Feint, Shade Shift | |
+| BRD | Troubadour, Nature's Minne | |
+| MCH | Tactician, Dismantle | |
+| DNC | Shield Samba, Improvisation | |
+| BLM, SMN | Addle | Manaward (BLM), Radiant Aegis (SMN) |
+| RDM | Addle, Magick Barrier | |
+| PCT | Addle, Tempera Coat | |
+
+**Per cast** (which casts of those skills stay):
+
+| Skill | The cast shows when |
+| --- | --- |
+| A tank's single-target cooldown (The Blackest Night, Oblation, Heart of Corundum) | it is cast on a healer or a DPS, or has no target yet; on the caster or another tank it hides |
+| Another job's single-target cast (Adloquium, Eukrasian Diagnosis) | it is not on the caster alone |
+| Helios Conjunction, Aspected Benefic | the Astrologian's Neutral Sect is up when it is cast (it then adds a shield) |
+| Tempera Coat | a Tempera Grassa follow-up spread it |
+| Zoe, Recitation, Deployment Tactics | in the per-hit views they are badges on the cast they changed (see above) |
 
 ### Non-stacking groups — same effect, counts once
 

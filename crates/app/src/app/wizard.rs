@@ -30,7 +30,7 @@ use ffxiv_timeline_core::{
 use super::{file_ops, state::AppState};
 use crate::ui::{
     anim,
-    buttons::ButtonKind,
+    buttons::{ButtonKind, ButtonSize},
     controls::{AppButton, ButtonLook},
     fields::{DraftEvent, FieldLook, TextField},
     icons::{icon, IconName},
@@ -422,10 +422,13 @@ impl Render for SetupWizard {
             .gap(theme::rem(1.0))
             .child(modal_title(window, "New Timeline", TitleStyle::Plain(1.5)))
             .child(
-                AppButton::new("wizard-open", ButtonLook::Surface)
-                    .label("Open File\u{2026}")
-                    .width(ROSTER_W)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_timeline(window, cx))),
+                AppButton::new(
+                    "wizard-open",
+                    ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
+                )
+                .label("Open File\u{2026}")
+                .width(ROSTER_W)
+                .on_click(cx.listener(|this, _, window, cx| this.open_timeline(window, cx))),
             );
         let hint = div()
             .flex_none()

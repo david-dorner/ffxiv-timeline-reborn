@@ -1,4 +1,5 @@
-//! Tests for the version-2 to version-3 upgrade, on hand-written JSON.
+//! Tests for the version-2 to version-3, version-3 to version-4 and version-4 to
+//! version-5 upgrades, on hand-written JSON.
 
 use serde_json::{json, Value};
 
@@ -69,8 +70,34 @@ fn the_version_becomes_3_and_the_summary_names_version_2() {
 #[test]
 fn a_summary_of_nothing_upgraded_names_the_current_version() {
     let none = UpgradeSummary::default();
-    assert_eq!(none.from_version, 3);
+    assert_eq!(none.from_version, 5);
     assert!(!none.upgraded());
+}
+
+#[test]
+fn the_version_3_step_changes_only_the_version() {
+    let mut f = file(5.0, vec![inst("m", "sch.adloquium", "s", 1.0)]);
+    f["schema_version"] = json!(3);
+    let mut want = f.clone();
+    want["schema_version"] = json!(4);
+    upgrade_v3_to_v4(&mut f);
+    assert_eq!(f, want);
+    let mut not_an_object = json!([1, 2]);
+    upgrade_v3_to_v4(&mut not_an_object);
+    assert_eq!(not_an_object, json!([1, 2]));
+}
+
+#[test]
+fn the_version_4_step_changes_only_the_version() {
+    let mut f = file(5.0, vec![inst("m", "sch.adloquium", "s", 1.0)]);
+    f["schema_version"] = json!(4);
+    let mut want = f.clone();
+    want["schema_version"] = json!(5);
+    upgrade_v4_to_v5(&mut f);
+    assert_eq!(f, want);
+    let mut not_an_object = json!([1, 2]);
+    upgrade_v4_to_v5(&mut not_an_object);
+    assert_eq!(not_an_object, json!([1, 2]));
 }
 
 #[test]

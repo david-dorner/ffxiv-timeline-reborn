@@ -73,7 +73,7 @@ pub fn notice(
                 .child(
                     AppButton::new(
                         SharedString::from(format!("{id}-close")),
-                        ButtonLook::Kind(ButtonKind::CloseGlyphSmall),
+                        ButtonLook::Kind(ButtonKind::CloseGlyph),
                     )
                     .label("\u{00d7}")
                     .tooltip("Close")

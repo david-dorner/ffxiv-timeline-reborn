@@ -6,7 +6,7 @@
 //! | [`build_chip_layout`] | per-slot per-row chips + greedy sub-column colouring |
 //! | [`compute_child_placement`] | re-anchor targets of a selected gated child |
 //! | [`reanchor_updates`] / [`remove_child_plan`] | re-anchor / remove via restack |
-//! | [`build_render_items`] | phase headers interleaved with hit rows, `P{n}: ` prefix |
+//! | [`build_render_items`] | phase headers interleaved with hit rows, `P2: ` / `I1: ` prefix |
 //! | [`cell_layout`] | one slot cell: chips, gaps, placement slot |
 //! | [`row_is_mitigation_free`] | the mitigation-free row marker |
 //! | [`commit_effect_time`] / [`effect_time_is_valid`] | Time cell validate / commit clamp |
@@ -18,7 +18,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::damage_chip::slot_label;
 use super::mit_bar::{bar_icon_candidates, bar_name};
+use super::mit_display::{cooldown_receiver, modifier_show, ModifierShow, Receiver};
 use super::simple_grid_empty_row::{is_row_mitigation_free, ChipPresence};
 use super::simple_grid_placement::{
     legal_child_anchor_rows, restack_gated_children, AnchorRow, ChildAnchorParams, EffectTimeEntry,
@@ -29,12 +31,15 @@ use crate::data::mit_library::get_mit_by_id;
 use crate::domain::cast_resolution::WindowEndCause;
 use crate::domain::effects::{effects_end, EffectSpan, SpanEnd};
 use crate::domain::evaluate_timeline::ResolvedMits;
+use crate::domain::hit_series::{series_shape, SeriesShape};
 use crate::domain::mit_windows::{resolved_presence_seconds, InstanceWindow};
-use crate::domain::phases::phase_ordinal_for;
+use crate::domain::phases::{phase_labels, phase_ordinal_for};
 use crate::domain::placement::{child_zone, parent_window_for_child, ParentWindow};
 use crate::domain::types::{
-    BossAbilityInstance, MitAffects, MitigationInstance, MitigationType, Phase, PlayerSlot,
+    effective_type, BossAbilityInstance, BossAbilityType, JobOrUnset, MitAffects,
+    MitigationInstance, MitigationType, Phase, PlayerSlot,
 };
+use crate::util::format_number;
 
 /// Fixed leading columns: Time, Ability, Type, Damage.
 pub const FIXED_COLUMN_COUNT: usize = 4;
@@ -46,12 +51,24 @@ pub const NO_TIMELINE_TEXT: &str = "No timeline loaded.";
 pub const PLACEMENT_SLOT_TITLE: &str = "Move child here";
 pub const REMOVE_CHILD_TITLE: &str = "Remove this child";
 
+/// Hits toggle: `(every hit has a row, label)`.
+pub const HITS_OPTIONS: [(bool, &str); 2] = [(false, "First"), (true, "All")];
+
 /// Total table columns excluding the filler: `FIXED_COLUMN_COUNT + displayed slots`.
 pub fn total_columns(displayed_slot_count: usize) -> usize {
     FIXED_COLUMN_COUNT + displayed_slot_count
 }
 
+/// The player a tank's single-target cooldown is cast on, when that is someone else.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChipReceiver {
+    pub slot_id: String,
+    pub job: JobOrUnset,
+    /// The slot's label (`name_label`, else the job), for tooltips and text.
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChipInfo {
     /// The chip's own instance: selected on click (a gated child selecting itself
     /// opens its placement slots).
@@ -67,6 +84,57 @@ pub struct ChipInfo {
     pub is_home: bool,
     /// Gated child (auto-spawned with a parent); visually marked with a dashed outline.
     pub is_gated: bool,
+    /// Who the cast is on, for a tank's cooldown cast on someone else (on every row the
+    /// cooldown is listed).
+    pub receiver: Option<ChipReceiver>,
+    /// A tank's single-target cooldown with no target picked yet (Home chips only).
+    pub receiver_unset: bool,
+    /// Seconds between the cast and the first hit it covers, when that is longer than
+    /// the lead threshold (Home chips of casts that are not gated only).
+    pub lead_sec: Option<f64>,
+    /// Modifier casts this cast used (Zoe, Recitation, Emergency Tactics), drawn as
+    /// badges on its Home chip; the modifiers have no chips of their own.
+    pub modifiers: Vec<ChipModifier>,
+}
+
+/// A modifier cast shown as a badge on the Home chip of the cast that used it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChipModifier {
+    /// The modifier's own instance: selected when the badge is clicked.
+    pub instance_id: String,
+    /// Icon names to try, best first, as for [`ChipInfo::icon_candidates`].
+    pub icon_candidates: Vec<String>,
+    pub name: String,
+}
+
+/// Title suffix of a modifier cast that nothing used.
+pub const UNUSED_MODIFIER_NOTE: &str = " (not used by a cast)";
+
+/// The receiver of a tank's cooldown as a chip carries it: `(receiver, unset)`.
+pub fn chip_receiver(
+    inst: &MitigationInstance,
+    ty: &MitigationType,
+    roster: &[PlayerSlot],
+) -> (Option<ChipReceiver>, bool) {
+    match cooldown_receiver(inst, ty, roster) {
+        Receiver::None => (None, false),
+        Receiver::Unset => (None, true),
+        Receiver::Slot(slot) => (
+            Some(ChipReceiver {
+                slot_id: slot.id.clone(),
+                job: slot.job,
+                label: slot_label(slot),
+            }),
+            false,
+        ),
+    }
+}
+
+/// The lead of a cast: how far its time lies before the hit it first covers, only when
+/// that is strictly longer than `threshold_sec`.
+pub fn lead_seconds(cast_time: f64, first_hit_time: f64, threshold_sec: f64) -> Option<f64> {
+    let lead = first_hit_time - cast_time;
+    (lead > threshold_sec).then_some(lead)
 }
 
 /// What a cast's name is followed by where it is listed as text: ` (until m:ss)` when
@@ -98,16 +166,121 @@ pub fn cast_note(
 /// Rows in display order: effect_time asc, tiebroken by index in the source array.
 /// Returns indices into `boss_instances`.
 pub fn sort_rows(boss_instances: &[BossAbilityInstance]) -> Vec<usize> {
+    sort_rows_by(boss_instances, |_| false)
+}
+
+/// [`sort_rows`] with a tank buster placed before the other hits of the same second,
+/// so a tank's personal cooldown is first applied to the buster. `types` are the
+/// timeline's ability types; a hit's own overrides count.
+pub fn sort_rows_tank_buster_first(
+    boss_instances: &[BossAbilityInstance],
+    types: &[BossAbilityType],
+) -> Vec<usize> {
+    sort_rows_by(boss_instances, |inst| {
+        types
+            .iter()
+            .find(|t| t.id == inst.type_id)
+            .is_some_and(|declared| effective_type(inst, declared).tank_buster.is_some())
+    })
+}
+
+fn sort_rows_by(
+    boss_instances: &[BossAbilityInstance],
+    is_tank_buster: impl Fn(&BossAbilityInstance) -> bool,
+) -> Vec<usize> {
     let mut tagged: Vec<usize> = (0..boss_instances.len()).collect();
     tagged.sort_by(|&a, &b| {
         let (ta, tb) = (boss_instances[a].effect_time, boss_instances[b].effect_time);
         if ta == tb {
-            a.cmp(&b)
+            // true sorts first.
+            is_tank_buster(&boss_instances[b])
+                .cmp(&is_tank_buster(&boss_instances[a]))
+                .then(a.cmp(&b))
         } else {
             ta.partial_cmp(&tb).unwrap_or_else(|| ta.total_cmp(&tb))
         }
     });
     tagged
+}
+
+/// Which multi-hit placements the user opened or closed by hand, against the
+/// toolbar's First/All setting. The toolbar setting clears the overrides.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeriesExpansion {
+    expanded: HashSet<String>,
+    collapsed: HashSet<String>,
+}
+
+impl SeriesExpansion {
+    /// Whether the placement `first_id` (its first hit's id) shows a row per hit:
+    /// its own override, else `all_hits`.
+    pub fn is_expanded(&self, first_id: &str, all_hits: bool) -> bool {
+        if self.expanded.contains(first_id) {
+            true
+        } else if self.collapsed.contains(first_id) {
+            false
+        } else {
+            all_hits
+        }
+    }
+
+    /// Flips one placement against what it currently shows.
+    pub fn toggle(&mut self, first_id: &str, all_hits: bool) {
+        let next = !self.is_expanded(first_id, all_hits);
+        self.expanded.remove(first_id);
+        self.collapsed.remove(first_id);
+        if next != all_hits {
+            let set = if next {
+                &mut self.expanded
+            } else {
+                &mut self.collapsed
+            };
+            set.insert(first_id.to_string());
+        }
+    }
+
+    /// Drops every override: all placements follow the toolbar again.
+    pub fn clear(&mut self) {
+        self.expanded.clear();
+        self.collapsed.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.expanded.is_empty() && self.collapsed.is_empty()
+    }
+}
+
+/// Whether the row of a hit is listed: plain hits and first hits always, a later hit
+/// of a series only when that series is expanded.
+pub fn hit_row_listed(
+    info: Option<&SeriesRowInfo>,
+    expansion: &SeriesExpansion,
+    all_hits: bool,
+) -> bool {
+    info.is_none_or(|i| i.hit_index == 0 || expansion.is_expanded(&i.first_id, all_hits))
+}
+
+/// `(first row, hidden row)` for each hit of a collapsed series, for
+/// [`fold_hidden_rows`]. `row_of` maps a hit id to its row index.
+pub fn hidden_row_groups(
+    series: &HashMap<String, SeriesRowInfo>,
+    row_of: &HashMap<&str, usize>,
+    expansion: &SeriesExpansion,
+    all_hits: bool,
+) -> Vec<(usize, usize)> {
+    let mut groups: Vec<(usize, usize)> = series
+        .iter()
+        .filter(|(_, info)| !hit_row_listed(Some(info), expansion, all_hits))
+        .filter_map(|(id, info)| {
+            Some((
+                *row_of.get(info.first_id.as_str())?,
+                *row_of.get(id.as_str())?,
+            ))
+        })
+        .collect();
+    // The map's order is random; folding depends on order, so fix it.
+    groups.sort_unstable();
+    groups
 }
 
 /// Displayed slots: the roster minus hidden slot ids (same semantics as the canvas
@@ -122,7 +295,7 @@ pub fn displayed_slots<'a>(
         .collect()
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChipLayout {
     /// slot id -> row index -> chips positioned by sub-column (array index =
     /// column; holes are `None` gaps, already densified).
@@ -131,6 +304,17 @@ pub struct ChipLayout {
     /// align a selected child's placement slots under its Home chip's column.
     pub column_by_id: HashMap<String, usize>,
 }
+
+/// A cast with what its chips show: instance, name, tooltip, icon candidates, receiver
+/// and whether that receiver is still unset.
+type ResolvedCast<'a> = (
+    &'a MitigationInstance,
+    &'a str,
+    String,
+    Vec<String>,
+    Option<ChipReceiver>,
+    bool,
+);
 
 struct Interval {
     i: usize,
@@ -148,7 +332,9 @@ struct Interval {
 /// under its Home chip. Instances whose type is no longer in the library are skipped,
 /// and so are casts that cannot be made where they sit (locked out, a child outside its
 /// parent's window, a card that is not in hand): they are present at no hit. A chip carries the name and icon of
-/// the form its cast resolved to.
+/// the form its cast resolved to. A modifier cast that a cast used is a badge on that
+/// cast's Home chip instead of a chip of its own (none at all for Zoe on Pneuma); one
+/// nothing used is a single Home chip without Coverage markers.
 pub fn build_chip_layout(
     displayed_slots: &[&PlayerSlot],
     mit_instances: &[MitigationInstance],
@@ -160,6 +346,8 @@ pub fn build_chip_layout(
         mit_instances,
         hit_times,
         resolved_mits,
+        None,
+        &[],
         None,
     )
 }
@@ -192,18 +380,55 @@ fn effects_presence_seconds(spans: &[EffectSpan], effect_time: f64) -> Option<f6
 /// [`build_chip_layout`] with the casts' real ends: a cast stays on a hit row only
 /// while one of its effects is still going (a shield that was used up is gone from
 /// the hits after it), and a cast the damage walk left out is not shown. Without
-/// `evaluated` a cast is shown for its whole window.
+/// `evaluated` a cast is shown for its whole window. Home chips carry the receiver of a
+/// tank's cooldown (looked up in the whole `roster`, hidden slots included) and, with a
+/// `lead_threshold_sec`, the lead of the cast.
 pub fn build_chip_layout_evaluated(
     displayed_slots: &[&PlayerSlot],
     mit_instances: &[MitigationInstance],
     hit_times: &[f64],
     resolved_mits: &ResolvedMits,
     evaluated: Option<EvaluatedCasts<'_>>,
+    roster: &[PlayerSlot],
+    lead_threshold_sec: Option<f64>,
 ) -> ChipLayout {
     let mut layout = ChipLayout::default();
+    let is_left_out = |id: &str| {
+        resolved_mits.is_blocked(id) || evaluated.is_some_and(|e| e.blocked_ids.contains(id))
+    };
+    let mut modifiers_by_consumer: HashMap<&str, Vec<ChipModifier>> = HashMap::new();
+    let mut shows: HashMap<&str, ModifierShow> = HashMap::new();
+    for m in mit_instances {
+        let Some(ty) = get_mit_by_id(&m.type_id) else {
+            continue;
+        };
+        if is_left_out(&m.id) {
+            continue;
+        }
+        let Some(show) = modifier_show(m, ty, &resolved_mits.resolution, mit_instances) else {
+            continue;
+        };
+        if let ModifierShow::Badge(consumer_id) = show {
+            let cast = resolved_mits.resolution.get(&m.id);
+            modifiers_by_consumer
+                .entry(consumer_id)
+                .or_default()
+                .push(ChipModifier {
+                    instance_id: m.id.clone(),
+                    icon_candidates: bar_icon_candidates(ty, cast)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    name: bar_name(ty, cast).to_string(),
+                });
+        }
+        shows.insert(m.id.as_str(), show);
+    }
     for slot in displayed_slots {
-        let mut resolved: Vec<(&MitigationInstance, &str, String, Vec<String>)> = Vec::new();
+        let mut resolved: Vec<ResolvedCast> = Vec::new();
         let mut inputs: Vec<ProjectionInput> = Vec::new();
+        // Per resolved cast: shown on its Home hit only (an unused modifier).
+        let mut home_only: Vec<bool> = Vec::new();
         for m in mit_instances {
             if m.player_slot_id != slot.id {
                 continue;
@@ -211,36 +436,91 @@ pub fn build_chip_layout_evaluated(
             let Some(ty) = get_mit_by_id(&m.type_id) else {
                 continue;
             };
-            if resolved_mits.is_blocked(&m.id)
-                || evaluated.is_some_and(|e| e.blocked_ids.contains(&m.id))
-            {
+            if is_left_out(&m.id) {
                 continue;
             }
+            let show = shows.get(m.id.as_str()).copied();
+            if matches!(show, Some(ModifierShow::Badge(_) | ModifierShow::Hidden)) {
+                continue;
+            }
+            let unused_modifier = show == Some(ModifierShow::Unused);
+            home_only.push(unused_modifier);
             let cast = resolved_mits.resolution.get(&m.id);
-            let duration_sec = evaluated
+            let mut duration_sec = evaluated
                 .and_then(|e| e.effects.get(&m.id))
                 .and_then(|spans| effects_presence_seconds(spans, m.effect_time))
                 .unwrap_or_else(|| resolved_presence_seconds(&resolved_mits.windows, m, ty));
+            // The shield a badge'd spreading cast carries on stays with this cast.
+            let spread_end = modifiers_by_consumer
+                .get(m.id.as_str())
+                .into_iter()
+                .flatten()
+                .filter(|modifier| {
+                    mit_instances
+                        .iter()
+                        .find(|x| x.id == modifier.instance_id)
+                        .and_then(|x| get_mit_by_id(&x.type_id))
+                        .is_some_and(|t| t.spreads_pool.is_some())
+                })
+                .filter_map(|modifier| evaluated?.effects.get(&modifier.instance_id))
+                .filter_map(|spans| effects_end(spans))
+                .reduce(f64::max);
+            if let Some(end) = spread_end {
+                duration_sec = duration_sec.max(end - m.effect_time);
+            }
             inputs.push(ProjectionInput {
                 id: m.id.clone(),
                 effect_time: m.effect_time,
                 duration_sec,
             });
             let name = bar_name(ty, cast);
+            let (receiver, receiver_unset) = chip_receiver(m, ty, roster);
+            let mut title = format!(
+                "{name}{}",
+                cast_note(m, ty, resolved_mits.windows.instance.get(&m.id))
+            );
+            if unused_modifier {
+                title.push_str(UNUSED_MODIFIER_NOTE);
+            }
+            for modifier in modifiers_by_consumer
+                .get(m.id.as_str())
+                .into_iter()
+                .flatten()
+            {
+                title.push_str(&format!(" + {}", modifier.name));
+            }
+            if let Some(r) = &receiver {
+                title.push_str(&format!(" \u{2192} {}", r.label));
+            }
             resolved.push((
                 m,
                 name,
-                format!(
-                    "{name}{}",
-                    cast_note(m, ty, resolved_mits.windows.instance.get(&m.id))
-                ),
+                title,
                 bar_icon_candidates(ty, cast)
                     .into_iter()
                     .map(str::to_string)
                     .collect(),
+                receiver,
+                receiver_unset,
             ));
         }
-        let projections = project_instances_to_hits(hit_times, &inputs);
+        let mut projections = project_instances_to_hits(hit_times, &inputs);
+        // Rows at the same second as a cast's first covered hit are all first
+        // applications: the cast covers every one of them.
+        for p in &mut projections {
+            let Some(home) = p.home_hit_index else {
+                continue;
+            };
+            for j in home..hit_times.len() {
+                if hit_times[j] != hit_times[home] {
+                    break;
+                }
+                if !p.covered_hit_indices.contains(&j) {
+                    p.covered_hit_indices.push(j);
+                }
+            }
+            p.covered_hit_indices.sort_unstable();
+        }
 
         // Assign each visible instance a stable sub-column via greedy interval
         // colouring over its covered-row range (home..last). Overlapping instances
@@ -252,10 +532,19 @@ pub fn build_chip_layout_evaluated(
             let Some(home) = p.home_hit_index else {
                 continue;
             };
+            let end = if home_only[i] {
+                p.covered_hit_indices
+                    .iter()
+                    .copied()
+                    .rfind(|&j| hit_times[j] == hit_times[home])
+                    .unwrap_or(home)
+            } else {
+                p.covered_hit_indices.last().copied().unwrap_or(home)
+            };
             intervals.push(Interval {
                 i,
                 start: home,
-                end: p.covered_hit_indices.last().copied().unwrap_or(home),
+                end,
                 effect_time: resolved[i].0.effect_time,
                 id: resolved[i].0.id.clone(),
             });
@@ -288,10 +577,23 @@ pub fn build_chip_layout_evaluated(
             let Some(home) = p.home_hit_index else {
                 continue;
             };
-            let (instance, name, title, icon_candidates) = &resolved[i];
+            let (instance, name, title, icon_candidates, receiver, receiver_unset) = &resolved[i];
+            let lead_sec = lead_threshold_sec
+                .filter(|_| instance.parent_instance_id.is_none())
+                .and_then(|threshold| {
+                    lead_seconds(instance.effect_time, hit_times[home], threshold)
+                });
             let column = column_by_proj.get(&i).copied().unwrap_or(0);
             layout.column_by_id.insert(instance.id.clone(), column);
+            let modifiers = modifiers_by_consumer
+                .get(instance.id.as_str())
+                .cloned()
+                .unwrap_or_default();
             for &hit_idx in &p.covered_hit_indices {
+                if home_only[i] && hit_times[hit_idx] != hit_times[home] {
+                    continue;
+                }
+                let is_home = hit_times[hit_idx] == hit_times[home];
                 let chips = row_map.entry(hit_idx).or_default();
                 // Densify: column assignment leaves holes for unoccupied
                 // sub-columns; fill them with `None` so gaps render.
@@ -303,8 +605,16 @@ pub fn build_chip_layout_evaluated(
                     name: (*name).to_string(),
                     title: title.clone(),
                     icon_candidates: icon_candidates.clone(),
-                    is_home: hit_idx == home,
+                    is_home,
                     is_gated: instance.parent_instance_id.is_some(),
+                    receiver: receiver.clone(),
+                    receiver_unset: *receiver_unset && is_home,
+                    lead_sec: lead_sec.filter(|_| is_home),
+                    modifiers: if is_home {
+                        modifiers.clone()
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
         }
@@ -320,6 +630,179 @@ impl ChipLayout {
             .get(slot_id)?
             .get(&row_index)
             .map(Vec::as_slice)
+    }
+}
+
+/// Where a hit sits in its multi-hit placement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeriesRowInfo {
+    /// 0 for the first hit.
+    pub hit_index: usize,
+    /// The id of the placement's first hit (the placement's own id).
+    pub first_id: String,
+    pub shape: SeriesShape,
+}
+
+/// The series position of every hit of a multi-hit placement, keyed by hit id.
+/// Plain placements have no entry.
+pub fn series_rows(boss_instances: &[BossAbilityInstance]) -> HashMap<String, SeriesRowInfo> {
+    let mut out = HashMap::new();
+    for inst in boss_instances {
+        let (Some(shape), Some(series)) = (series_shape(inst), inst.series.as_ref()) else {
+            continue;
+        };
+        for (hit_index, hit) in series.hits.iter().enumerate() {
+            out.insert(
+                hit.id.clone(),
+                SeriesRowInfo {
+                    hit_index,
+                    first_id: inst.id.clone(),
+                    shape,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// The text a series row's name is followed by. With only the first hit shown it
+/// reads `x3 / 3s` (hit count and interval, just `x3` when the hits are not evenly
+/// spaced); with every hit shown each row reads `1/3`, `2/3`, ...
+pub fn series_note(info: &SeriesRowInfo, all_hits: bool) -> String {
+    if all_hits {
+        return format!("{}/{}", info.hit_index + 1, info.shape.hits);
+    }
+    if info.shape.regular {
+        format!(
+            "x{} / {}s",
+            info.shape.hits,
+            format_number(info.shape.hit_spacing_sec)
+        )
+    } else {
+        format!("x{}", info.shape.hits)
+    }
+}
+
+/// Folds the rows of the hidden hits of a series into the series' first row: a cast
+/// that covers a hidden hit shows there. Each group is `(first row, hidden row)`.
+/// A cast already listed on the first row keeps that chip; one that starts at a hidden
+/// hit becomes the first row's Home chip (its lead is measured to the first row).
+pub fn fold_hidden_rows(
+    layout: &mut ChipLayout,
+    groups: &[(usize, usize)],
+    hit_times: &[f64],
+    lead_threshold_sec: Option<f64>,
+) {
+    for rows in layout.chips_by_slot_row.values_mut() {
+        for &(first, hidden) in groups {
+            let Some(moved) = rows.remove(&hidden) else {
+                continue;
+            };
+            let delta = hit_times[hidden] - hit_times[first];
+            let target = rows.entry(first).or_default();
+            for mut chip in moved.into_iter().flatten() {
+                // The same cast, or the same ability for the same receiver (one shield
+                // used per hit), is shown once.
+                let listed = target.iter().flatten().any(|c| {
+                    c.instance_id == chip.instance_id
+                        || (c.name == chip.name
+                            && c.icon_candidates == chip.icon_candidates
+                            && c.receiver == chip.receiver
+                            && c.receiver_unset == chip.receiver_unset)
+                });
+                if listed {
+                    continue;
+                }
+                chip.is_home = true;
+                chip.lead_sec = chip.lead_sec.and_then(|l| {
+                    lead_seconds(0.0, l - delta, lead_threshold_sec.unwrap_or(f64::MAX))
+                });
+                match layout.column_by_id.get(&chip.instance_id) {
+                    Some(&col) if target.get(col).is_some_and(Option::is_none) => {
+                        target[col] = Some(chip)
+                    }
+                    Some(&col) if col >= target.len() => {
+                        target.resize(col, None);
+                        target.push(Some(chip));
+                    }
+                    _ => target.push(Some(chip)),
+                }
+            }
+        }
+    }
+}
+
+/// Gives each cast its first application on every shown row at the earliest time it
+/// covers: simultaneous rows are all "first", later rows are coverage. A cast whose
+/// Home row is filtered out (a hidden tank buster, a phase out of focus) so becomes
+/// Home on the first shown rows it covers, with the receiver, the lead and the modifier
+/// badges of its Home chip, so a hidden row never swallows them. `shown_rows` holds the
+/// row indexes that are listed; fold collapsed series rows first ([`fold_hidden_rows`]).
+pub fn promote_visible_homes(
+    layout: &mut ChipLayout,
+    shown_rows: &HashSet<usize>,
+    hit_times: &[f64],
+    lead_threshold_sec: Option<f64>,
+) {
+    for rows in layout.chips_by_slot_row.values_mut() {
+        // The Home chip of each cast, from its earliest row.
+        let mut homes: HashMap<String, (usize, ChipInfo)> = HashMap::new();
+        for (&row, chips) in rows.iter() {
+            for chip in chips.iter().flatten().filter(|c| c.is_home) {
+                match homes.get(&chip.instance_id) {
+                    Some((r, _)) if *r <= row => {}
+                    _ => {
+                        homes.insert(chip.instance_id.clone(), (row, chip.clone()));
+                    }
+                }
+            }
+        }
+        // The earliest time each cast shows on a shown row.
+        let mut first_time: HashMap<&str, f64> = HashMap::new();
+        for (&row, chips) in rows.iter() {
+            if !shown_rows.contains(&row) {
+                continue;
+            }
+            for chip in chips.iter().flatten() {
+                let t = hit_times[row];
+                first_time
+                    .entry(chip.instance_id.as_str())
+                    .and_modify(|f| *f = f.min(t))
+                    .or_insert(t);
+            }
+        }
+        let first_time: HashMap<String, f64> = first_time
+            .into_iter()
+            .map(|(id, t)| (id.to_string(), t))
+            .collect();
+        for (&row, chips) in rows.iter_mut() {
+            if !shown_rows.contains(&row) {
+                continue;
+            }
+            for chip in chips.iter_mut().flatten() {
+                let (Some(&first), Some((home_row, home))) = (
+                    first_time.get(&chip.instance_id),
+                    homes.get(&chip.instance_id),
+                ) else {
+                    continue;
+                };
+                if hit_times[row] != first {
+                    chip.is_home = false;
+                    chip.receiver_unset = false;
+                    chip.lead_sec = None;
+                    chip.modifiers.clear();
+                } else if !chip.is_home || *home_row != row {
+                    let delta = hit_times[row] - hit_times[*home_row];
+                    chip.is_home = true;
+                    chip.receiver = home.receiver.clone();
+                    chip.receiver_unset = home.receiver_unset;
+                    chip.modifiers = home.modifiers.clone();
+                    chip.lead_sec = home.lead_sec.and_then(|l| {
+                        lead_seconds(0.0, l + delta, lead_threshold_sec.unwrap_or(f64::MAX))
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -522,7 +1005,10 @@ pub fn remove_child_plan(placement: Option<&ChildPlacement>, child_id: &str) -> 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderItem {
     Phase {
+        /// 1-based position in the phase list (not the label's number).
         ordinal: usize,
+        /// `"P2"` / `"I1"`.
+        label: String,
         name: String,
     },
     Hit {
@@ -530,13 +1016,13 @@ pub enum RenderItem {
         source_index: usize,
         /// Index in display order (zebra striping, the `chips_by_slot_row` key).
         row_index: usize,
-        /// `"P{n}: "` when phases exist, else `""` (tags the Time cell).
+        /// `"P2: "` / `"I1: "` when phases exist, else `""` (tags the Time cell).
         phase_prefix: String,
     },
 }
 
 /// Hit rows interleaved with a phase header at each boundary (when phases exist);
-/// the `"P{n}: "` prefix tags each hit's Time cell. Flat list otherwise.
+/// the `"P2: "` / `"I1: "` prefix tags each hit's Time cell. Flat list otherwise.
 /// `sorted_rows` = [`sort_rows`] output.
 pub fn build_render_items(
     boss_instances: &[BossAbilityInstance],
@@ -544,6 +1030,7 @@ pub fn build_render_items(
     phases: &[Phase],
 ) -> Vec<RenderItem> {
     let mut items = Vec::new();
+    let labels = phase_labels(phases);
     let mut last_ordinal: Option<usize> = None;
     for (row_index, &source_index) in sorted_rows.iter().enumerate() {
         let inst = &boss_instances[source_index];
@@ -553,22 +1040,28 @@ pub fn build_render_items(
                 let name = phases
                     .get(ord - 1)
                     .map_or_else(|| format!("Phase {ord}"), |p| p.name.clone());
-                items.push(RenderItem::Phase { ordinal: ord, name });
+                let label = labels[ord - 1].prefix();
+                items.push(RenderItem::Phase {
+                    ordinal: ord,
+                    label,
+                    name,
+                });
                 last_ordinal = Some(ord);
             }
         }
         items.push(RenderItem::Hit {
             source_index,
             row_index,
-            phase_prefix: ordinal.map_or_else(String::new, |o| format!("P{o}: ")),
+            phase_prefix: ordinal
+                .map_or_else(String::new, |o| format!("{}: ", labels[o - 1].prefix())),
         });
     }
     items
 }
 
-/// Text of a phase header row: `"P{ordinal}: {name}"`.
-pub fn phase_head_text(ordinal: usize, name: &str) -> String {
-    format!("P{ordinal}: {name}")
+/// Text of a phase header row: `"P2: {name}"`.
+pub fn phase_head_text(label: &str, name: &str) -> String {
+    format!("{label}: {name}")
 }
 
 /// Where the selected child's placement slot goes in one cell.
@@ -811,6 +1304,7 @@ mod tests {
             id: id.to_string(),
             start_time: start,
             name: name.to_string(),
+            kind: Default::default(),
         }
     }
 
@@ -822,6 +1316,10 @@ mod tests {
             icon_candidates: vec![id.to_string()],
             is_home,
             is_gated: false,
+            receiver: None,
+            receiver_unset: false,
+            lead_sec: None,
+            modifiers: vec![],
         }
     }
 
@@ -934,25 +1432,207 @@ mod tests {
             .is_some_and(|cells| cells.iter().flatten().any(|c| c.instance_id == id))
     }
 
+    fn chip_of(layout: &ChipLayout, row: usize, id: &str) -> Option<ChipInfo> {
+        layout
+            .chips("s0", row)?
+            .iter()
+            .flatten()
+            .find(|c| c.instance_id == id)
+            .cloned()
+    }
+
+    fn badge_ids(chip: &ChipInfo) -> Vec<&str> {
+        chip.modifiers
+            .iter()
+            .map(|m| m.instance_id.as_str())
+            .collect()
+    }
+
+    fn shown_anywhere(layout: &ChipLayout, rows: usize, id: &str) -> bool {
+        (0..rows).any(|row| covers_hit(layout, row, id)) || layout.column_by_id.contains_key(id)
+    }
+
     #[test]
-    fn a_prime_covers_no_hit_from_the_cast_that_used_it_on() {
+    fn a_used_recitation_is_a_badge_on_the_cast_that_used_it() {
         use crate::domain::types::Job;
-        // Recitation lasts 15 s but the Adloquium at 14 uses it up.
+        // Recitation lasts 15 s; the Adloquium at 14 uses it up.
         let mits = [
             mit("rec", "sch.recitation", "s0", 10.0, None),
             targeted(mit("adl", "sch.adloquium", "s0", 14.0, None)),
         ];
         let (slot, resolved) = resolved_for(Job::SCH, &mits);
         let layout = build_chip_layout(&[&slot], &mits, &[12.0, 14.0, 20.0], &resolved);
-        assert!(covers_hit(&layout, 0, "rec"));
-        assert!(!covers_hit(&layout, 1, "rec"));
-        assert!(!covers_hit(&layout, 2, "rec"));
-        // Left unused it runs its whole length.
-        let alone = [mit("rec", "sch.recitation", "s0", 10.0, None)];
-        let (slot, resolved) = resolved_for(Job::SCH, &alone);
-        let layout = build_chip_layout(&[&slot], &alone, &[12.0, 24.0, 26.0], &resolved);
-        assert!(covers_hit(&layout, 0, "rec") && covers_hit(&layout, 1, "rec"));
-        assert!(!covers_hit(&layout, 2, "rec"));
+        assert!(!shown_anywhere(&layout, 3, "rec"));
+        let adl = chip_of(&layout, 1, "adl").expect("adloquium home");
+        assert_eq!(badge_ids(&adl), ["rec"]);
+        assert_eq!(adl.modifiers[0].name, "Recitation");
+        assert_eq!(adl.modifiers[0].icon_candidates, ["Recitation"]);
+        assert!(adl.title.ends_with(" + Recitation"), "{}", adl.title);
+        // The Adloquium's own column starts at its hit: no gap is left for Recitation.
+        assert_eq!(layout.column_by_id.get("adl"), Some(&0));
+        // Its markers carry no badge.
+        let marker = chip_of(&layout, 2, "adl").expect("adloquium marker");
+        assert!(!marker.is_home && marker.modifiers.is_empty());
+    }
+
+    #[test]
+    fn a_hidden_home_row_hands_the_first_application_to_the_next_shown_row() {
+        use crate::domain::types::Job;
+        // Hit 0 (a hidden tank buster) is the cast's Home; hit 1 is the first shown one.
+        let mits = [
+            mit("rec", "sch.recitation", "s0", 5.0, None),
+            targeted(mit("adl", "sch.adloquium", "s0", 10.0, None)),
+        ];
+        let (slot, resolved) = resolved_for(Job::SCH, &mits);
+        let hits = [12.0, 14.0, 20.0];
+        let mut layout = build_chip_layout(&[&slot], &mits, &hits, &resolved);
+        let shown: HashSet<usize> = [1, 2].into();
+        promote_visible_homes(&mut layout, &shown, &hits, Some(1.0));
+        let first = chip_of(&layout, 1, "adl").expect("adloquium on the first shown row");
+        assert!(first.is_home);
+        assert_eq!(badge_ids(&first), ["rec"]);
+        let later = chip_of(&layout, 2, "adl").expect("adloquium marker");
+        assert!(!later.is_home && later.modifiers.is_empty());
+    }
+
+    #[test]
+    fn a_collapsed_series_hands_the_application_to_the_first_shown_row() {
+        use crate::domain::types::Job;
+        let mits = [
+            mit("rec", "sch.recitation", "s0", 5.0, None),
+            targeted(mit("adl", "sch.adloquium", "s0", 10.0, None)),
+        ];
+        let (slot, resolved) = resolved_for(Job::SCH, &mits);
+        // Rows 0 (hidden tank buster), 1 and 2 (a collapsed series, 2 folded into 1).
+        let hits = [12.0, 14.0, 15.0];
+        let mut layout = build_chip_layout(&[&slot], &mits, &hits, &resolved);
+        fold_hidden_rows(&mut layout, &[(1, 2)], &hits, None);
+        promote_visible_homes(&mut layout, &[1].into(), &hits, None);
+        let first = chip_of(&layout, 1, "adl").expect("adloquium on the series row");
+        assert!(first.is_home);
+        assert_eq!(badge_ids(&first), ["rec"]);
+    }
+
+    #[test]
+    fn simultaneous_rows_are_all_the_first_application() {
+        use crate::domain::types::Job;
+        let mits = [mit("holos", "sge.holos", "s0", 5.0, None)];
+        let (slot, resolved) = resolved_for(Job::SGE, &mits);
+        // Rows 0 and 1 share a second; row 2 is later.
+        let hits = [10.0, 10.0, 20.0];
+        let mut layout = build_chip_layout(&[&slot], &mits, &hits, &resolved);
+        promote_visible_homes(&mut layout, &[0, 1, 2].into(), &hits, None);
+        assert!(chip_of(&layout, 0, "holos").unwrap().is_home);
+        assert!(chip_of(&layout, 1, "holos").unwrap().is_home);
+        assert!(!chip_of(&layout, 2, "holos").unwrap().is_home);
+    }
+
+    #[test]
+    fn a_hidden_row_does_not_swallow_the_first_application_of_its_second() {
+        use crate::domain::types::Job;
+        let mits = [mit("holos", "sge.holos", "s0", 5.0, None)];
+        let (slot, resolved) = resolved_for(Job::SGE, &mits);
+        let hits = [10.0, 10.0, 20.0];
+        let mut layout = build_chip_layout(&[&slot], &mits, &hits, &resolved);
+        promote_visible_homes(&mut layout, &[1, 2].into(), &hits, None);
+        assert!(chip_of(&layout, 1, "holos").unwrap().is_home);
+        assert!(!chip_of(&layout, 2, "holos").unwrap().is_home);
+        // Both of the second's rows hidden: the later row takes over.
+        let mut layout = build_chip_layout(&[&slot], &mits, &hits, &resolved);
+        promote_visible_homes(&mut layout, &[2].into(), &hits, None);
+        assert!(chip_of(&layout, 2, "holos").unwrap().is_home);
+    }
+
+    #[test]
+    fn collapsed_series_rows_at_one_second_are_all_first() {
+        use crate::domain::types::Job;
+        let mits = [mit("holos", "sge.holos", "s0", 4.0, None)];
+        let (slot, resolved) = resolved_for(Job::SGE, &mits);
+        // Two series, hits at 0 and 5 (rows 0..=3 as A0, B0, A1, B1); A1 and B1 fold
+        // into A0 and B0.
+        let hits = [0.0, 0.0, 5.0, 5.0];
+        let mut layout = build_chip_layout(&[&slot], &mits, &hits, &resolved);
+        fold_hidden_rows(&mut layout, &[(0, 2), (1, 3)], &hits, None);
+        promote_visible_homes(&mut layout, &[0, 1].into(), &hits, None);
+        assert!(chip_of(&layout, 0, "holos").unwrap().is_home);
+        assert!(chip_of(&layout, 1, "holos").unwrap().is_home);
+    }
+
+    #[test]
+    fn an_unused_modifier_is_one_home_chip_without_markers() {
+        use crate::domain::types::Job;
+        let alone = [mit("zoe", "sge.zoe", "s0", 10.0, None)];
+        let (slot, resolved) = resolved_for(Job::SGE, &alone);
+        let layout = build_chip_layout(&[&slot], &alone, &[12.0, 20.0, 24.0], &resolved);
+        let home = chip_of(&layout, 0, "zoe").expect("zoe home");
+        assert!(home.is_home);
+        assert_eq!(home.title, format!("Zoe{UNUSED_MODIFIER_NOTE}"));
+        assert!(!covers_hit(&layout, 1, "zoe") && !covers_hit(&layout, 2, "zoe"));
+    }
+
+    #[test]
+    fn a_used_zoe_is_a_badge_on_the_eukrasian_shield() {
+        use crate::domain::types::Job;
+        let mits = [
+            mit("zoe", "sge.zoe", "s0", 10.0, None),
+            targeted(mit("ed", "sge.eukrasian_diagnosis", "s0", 20.0, None)),
+        ];
+        let (slot, resolved) = resolved_for(Job::SGE, &mits);
+        let layout = build_chip_layout(&[&slot], &mits, &[12.0, 21.0, 25.0], &resolved);
+        assert!(!shown_anywhere(&layout, 3, "zoe"));
+        let ed = chip_of(&layout, 1, "ed").expect("shield home");
+        assert_eq!(badge_ids(&ed), ["zoe"]);
+        assert!(ed.title.ends_with(" + Zoe"), "{}", ed.title);
+    }
+
+    #[test]
+    fn a_zoe_added_after_its_shield_in_the_same_second_still_pairs() {
+        use crate::domain::types::Job;
+        let mits = [
+            targeted(mit("ed", "sge.eukrasian_diagnosis", "s0", 20.0, None)),
+            mit("zoe", "sge.zoe", "s0", 20.0, None),
+        ];
+        let (slot, resolved) = resolved_for(Job::SGE, &mits);
+        let layout = build_chip_layout(&[&slot], &mits, &[21.0], &resolved);
+        assert!(!shown_anywhere(&layout, 1, "zoe"));
+        assert_eq!(
+            badge_ids(&chip_of(&layout, 0, "ed").expect("shield")),
+            ["zoe"]
+        );
+    }
+
+    #[test]
+    fn a_zoe_used_by_pneuma_shows_nothing() {
+        use crate::domain::types::Job;
+        let mits = [
+            mit("zoe", "sge.zoe", "s0", 10.0, None),
+            mit("pn", "sge.pneuma", "s0", 20.0, None),
+        ];
+        let (slot, resolved) = resolved_for(Job::SGE, &mits);
+        assert!(resolved
+            .resolution
+            .get("zoe")
+            .is_some_and(|r| r.consumed_by.is_some()));
+        let layout = build_chip_layout(&[&slot], &mits, &[12.0, 20.0], &resolved);
+        assert!(!shown_anywhere(&layout, 2, "zoe"));
+        let pneuma = chip_of(&layout, 1, "pn").expect("pneuma");
+        assert!(pneuma.modifiers.is_empty());
+        assert_eq!(pneuma.title, "Pneuma");
+    }
+
+    #[test]
+    fn emergency_tactics_is_a_badge_on_the_adloquium_that_used_it() {
+        use crate::domain::types::Job;
+        let mits = [
+            mit("et", "sch.emergency_tactics", "s0", 10.0, None),
+            targeted(mit("adl", "sch.adloquium", "s0", 12.0, None)),
+        ];
+        let (slot, resolved) = resolved_for(Job::SCH, &mits);
+        let layout = build_chip_layout(&[&slot], &mits, &[11.0, 13.0], &resolved);
+        assert!(!shown_anywhere(&layout, 2, "et"));
+        let adl = chip_of(&layout, 1, "adl").expect("adloquium");
+        assert_eq!(badge_ids(&adl), ["et"]);
+        assert!(adl.title.ends_with(" + Emergency Tactics"), "{}", adl.title);
     }
 
     #[test]
@@ -1036,6 +1716,130 @@ mod tests {
         assert_eq!(layout.column_by_id.get("m2"), Some(&0));
     }
 
+    fn library_id(name: &str) -> String {
+        crate::data::mit_library::mit_library()
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("no library type named {name}"))
+            .id
+            .clone()
+    }
+
+    fn tank_roster() -> Vec<PlayerSlot> {
+        use crate::domain::types::Job;
+        vec![
+            PlayerSlot::new("s1", Job::WAR),
+            PlayerSlot::new("s2", Job::PLD),
+            PlayerSlot::new("s3", Job::WHM),
+        ]
+    }
+
+    /// The chips of the roster slots at the `shown` indexes, with the receivers looked
+    /// up over the whole roster.
+    fn layout_with(
+        roster: &[PlayerSlot],
+        shown: &[usize],
+        mits: &[MitigationInstance],
+        hits: &[f64],
+        threshold: Option<f64>,
+    ) -> ChipLayout {
+        let slots: Vec<&PlayerSlot> = shown.iter().map(|&i| &roster[i]).collect();
+        build_chip_layout_evaluated(&slots, mits, hits, &natural(), None, roster, threshold)
+    }
+
+    fn home_chip(layout: &ChipLayout, slot: &str, row: usize) -> ChipInfo {
+        layout
+            .chips(slot, row)
+            .and_then(|cells| cells.iter().flatten().find(|c| c.is_home))
+            .cloned()
+            .expect("a home chip")
+    }
+
+    #[test]
+    fn a_tank_cooldown_on_someone_else_carries_its_receiver_even_when_hidden() {
+        let roster = tank_roster();
+        let mut cast = mit("m1", &library_id("Intervention"), "s2", 10.0, None);
+        cast.target_slot_ids = vec!["s1".into()];
+        // The receiver (s1) is not displayed.
+        let layout = layout_with(&roster, &[1], &[cast], &[12.0], None);
+        let chip = home_chip(&layout, "s2", 0);
+        let receiver = chip.receiver.expect("a receiver");
+        assert_eq!(receiver.slot_id, "s1");
+        assert_eq!(
+            receiver.job,
+            JobOrUnset::Job(crate::domain::types::Job::WAR)
+        );
+        assert_eq!(receiver.label, "WAR");
+        assert!(!chip.receiver_unset);
+        assert!(chip.title.ends_with(" \u{2192} WAR"), "{}", chip.title);
+    }
+
+    #[test]
+    fn a_receiver_shows_on_every_row_of_the_cooldown() {
+        let roster = tank_roster();
+        let mut cast = mit("m1", &library_id("Intervention"), "s2", 10.0, None);
+        cast.target_slot_ids = vec!["s1".into()];
+        let layout = layout_with(&roster, &[1], &[cast], &[12.0, 14.0], None);
+        let marker = layout.chips("s2", 1).and_then(|c| c[0].clone()).unwrap();
+        assert!(!marker.is_home);
+        assert_eq!(marker.receiver.map(|r| r.slot_id), Some("s1".to_string()));
+    }
+
+    #[test]
+    fn self_cast_and_party_cooldowns_carry_no_receiver() {
+        let roster = tank_roster();
+        let mut oblation = mit("m1", &library_id("Oblation"), "s2", 10.0, None);
+        oblation.target_slot_ids = vec!["s2".into()];
+        let shake = mit("m2", &library_id("Shake It Off"), "s1", 10.0, None);
+        let layout = layout_with(&roster, &[0, 1], &[oblation, shake], &[12.0], None);
+        for slot in ["s1", "s2"] {
+            let chip = home_chip(&layout, slot, 0);
+            assert!(chip.receiver.is_none() && !chip.receiver_unset, "{slot}");
+        }
+    }
+
+    #[test]
+    fn a_tank_cooldown_without_a_target_is_flagged_unset() {
+        let roster = tank_roster();
+        let cast = mit("m1", &library_id("Intervention"), "s2", 10.0, None);
+        let layout = layout_with(&roster, &[1], &[cast], &[12.0, 14.0], None);
+        let chip = home_chip(&layout, "s2", 0);
+        assert!(chip.receiver.is_none() && chip.receiver_unset);
+        // Coverage markers carry no receiver flag.
+        let marker = layout.chips("s2", 1).and_then(|c| c[0].clone()).unwrap();
+        assert!(!marker.is_home && !marker.receiver_unset);
+    }
+
+    #[test]
+    fn the_lead_shows_only_beyond_the_threshold_on_home_chips() {
+        let roster = tank_roster();
+        let rampart = library_id("Rampart");
+        let hits = [15.0, 16.0];
+        let lead = |cast_at: f64, threshold: Option<f64>| {
+            let layout = layout_with(
+                &roster,
+                &[1],
+                &[mit("m1", &rampart, "s2", cast_at, None)],
+                &hits,
+                threshold,
+            );
+            let marker = layout.chips("s2", 1).and_then(|c| c[0].clone()).unwrap();
+            (home_chip(&layout, "s2", 0).lead_sec, marker.lead_sec)
+        };
+        assert_eq!(lead(5.0, Some(5.0)), (Some(10.0), None));
+        assert_eq!(lead(10.0, Some(5.0)), (None, None));
+        assert_eq!(lead(9.0, Some(5.0)), (Some(6.0), None));
+        assert_eq!(lead(5.0, None), (None, None));
+    }
+
+    #[test]
+    fn a_gated_child_shows_no_lead() {
+        let roster = tank_roster();
+        let child = mit("m2", &library_id("Rampart"), "s2", 5.0, Some("m1"));
+        let layout = layout_with(&roster, &[1], &[child], &[15.0], Some(5.0));
+        assert_eq!(home_chip(&layout, "s2", 0).lead_sec, None);
+    }
+
     #[test]
     fn render_items_interleave_phase_headers_with_prefixes() {
         let b = [boss("a", 5.0), boss("b", 70.0), boss("c", 80.0)];
@@ -1047,6 +1851,7 @@ mod tests {
             items[0],
             RenderItem::Phase {
                 ordinal: 1,
+                label: "P1".into(),
                 name: "Opener".into()
             }
         );
@@ -1062,6 +1867,7 @@ mod tests {
             items[2],
             RenderItem::Phase {
                 ordinal: 2,
+                label: "P2".into(),
                 name: "Nael".into()
             }
         );
@@ -1071,7 +1877,36 @@ mod tests {
         assert!(
             matches!(&flat[0], RenderItem::Hit { phase_prefix, .. } if phase_prefix.is_empty())
         );
-        assert_eq!(phase_head_text(2, "Nael"), "P2: Nael");
+        assert_eq!(phase_head_text("P2", "Nael"), "P2: Nael");
+    }
+
+    #[test]
+    fn an_intermission_is_labelled_i1_and_the_next_phase_stays_p2() {
+        let b = [boss("a", 5.0), boss("b", 70.0), boss("c", 130.0)];
+        let sorted = sort_rows(&b);
+        let mut phases = [
+            phase("p1", 0.0, "Opener"),
+            phase("p2", 60.0, "Adds"),
+            phase("p3", 120.0, "Burn"),
+        ];
+        phases[1].kind = crate::domain::types::PhaseKind::Intermission;
+        let items = build_render_items(&b, &sorted, &phases);
+        let heads: Vec<String> = items
+            .iter()
+            .filter_map(|i| match i {
+                RenderItem::Phase { label, name, .. } => Some(phase_head_text(label, name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heads, ["P1: Opener", "I1: Adds", "P2: Burn"]);
+        let prefixes: Vec<&str> = items
+            .iter()
+            .filter_map(|i| match i {
+                RenderItem::Hit { phase_prefix, .. } => Some(phase_prefix.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prefixes, ["P1: ", "I1: ", "P2: "]);
     }
 
     #[test]
@@ -1241,5 +2076,144 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].id, "b");
         assert_eq!(total_columns(shown.len()), 5);
+    }
+
+    fn series_info(hit_index: usize, regular: bool) -> SeriesRowInfo {
+        SeriesRowInfo {
+            hit_index,
+            first_id: "a".into(),
+            shape: SeriesShape {
+                hits: 3,
+                hit_spacing_sec: 3.0,
+                regular,
+                span_sec: 6.0,
+            },
+        }
+    }
+
+    #[test]
+    fn series_note_gives_count_and_interval_or_position() {
+        assert_eq!(series_note(&series_info(0, true), false), "x3 / 3s");
+        assert_eq!(series_note(&series_info(0, false), false), "x3");
+        assert_eq!(series_note(&series_info(1, true), true), "2/3");
+    }
+
+    #[test]
+    fn folding_moves_a_cast_that_starts_at_a_hidden_hit_onto_the_first_row() {
+        let mut layout = ChipLayout::default();
+        let rows = layout.chips_by_slot_row.entry("s".into()).or_default();
+        // Row 0: the series' first hit with a cast of its own; rows 1 and 2 are hidden hits.
+        rows.insert(0, vec![Some(chip("x", true))]);
+        rows.insert(1, vec![Some(chip("x", false)), Some(chip("y", true))]);
+        rows.insert(2, vec![Some(chip("y", false))]);
+        layout.column_by_id.insert("x".into(), 0);
+        layout.column_by_id.insert("y".into(), 1);
+        fold_hidden_rows(&mut layout, &[(0, 1), (0, 2)], &[10.0, 13.0, 16.0], None);
+        let first = layout.chips("s", 0).unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(first[0].as_ref().unwrap().is_home);
+        let y = first[1].as_ref().unwrap();
+        assert_eq!(y.instance_id, "y");
+        assert!(y.is_home);
+        assert!(layout.chips("s", 1).is_none());
+        assert!(layout.chips("s", 2).is_none());
+    }
+
+    fn ability(id: &str, tank_buster: bool) -> BossAbilityType {
+        BossAbilityType {
+            id: id.into(),
+            name: id.into(),
+            base_damage: 1.0,
+            damage_type: crate::domain::types::DamageType::Magical,
+            target_pattern: crate::domain::types::TargetPattern::Raidwide,
+            boss_targetable: true,
+            description: None,
+            tank_buster: tank_buster.then_some(crate::domain::types::TankBuster {
+                all_tanks: false,
+                hits: 1,
+                hit_spacing_sec: 3.0,
+            }),
+            alias: None,
+            multi_hit: None,
+        }
+    }
+
+    #[test]
+    fn a_tank_buster_sorts_before_other_hits_of_the_same_second_only() {
+        let mut aoe = boss("aoe", 10.0);
+        aoe.type_id = "aoe".into();
+        let mut tb = boss("tb", 10.0);
+        tb.type_id = "tb".into();
+        let mut early = boss("early", 5.0);
+        early.type_id = "aoe".into();
+        let mut tb2 = boss("tb2", 10.0);
+        tb2.type_id = "tb".into();
+        let b = [aoe, tb, early, tb2];
+        let types = [ability("aoe", false), ability("tb", true)];
+        // early, then the busters in source order, then the aoe.
+        assert_eq!(sort_rows_tank_buster_first(&b, &types), vec![2, 1, 3, 0]);
+        assert_eq!(sort_rows(&b), vec![2, 0, 1, 3]);
+    }
+
+    #[test]
+    fn manual_expansion_overrides_the_toolbar_and_clears() {
+        let mut e = SeriesExpansion::default();
+        assert!(!e.is_expanded("a", false));
+        assert!(e.is_expanded("a", true));
+        e.toggle("a", false);
+        assert!(e.is_expanded("a", false));
+        assert!(e.is_expanded("a", true));
+        e.toggle("b", true);
+        assert!(!e.is_expanded("b", true));
+        assert!(!e.is_expanded("b", false));
+        // Toggling back to the toolbar state leaves no override.
+        e.toggle("a", false);
+        assert!(!e.is_expanded("a", false));
+        e.clear();
+        assert!(e.is_empty());
+        assert!(e.is_expanded("b", true));
+    }
+
+    #[test]
+    fn hidden_groups_follow_the_per_series_state() {
+        let info = |i: usize, first: &str| SeriesRowInfo {
+            hit_index: i,
+            first_id: first.into(),
+            ..series_info(i, true)
+        };
+        let series = HashMap::from([
+            ("a".to_string(), info(0, "a")),
+            ("a2".to_string(), info(1, "a")),
+            ("b".to_string(), info(0, "b")),
+            ("b2".to_string(), info(1, "b")),
+        ]);
+        let row_of = HashMap::from([("a", 0), ("a2", 1), ("b", 2), ("b2", 3)]);
+        let mut e = SeriesExpansion::default();
+        let mut g = hidden_row_groups(&series, &row_of, &e, false);
+        g.sort();
+        assert_eq!(g, vec![(0, 1), (2, 3)]);
+        e.toggle("a", false);
+        assert_eq!(hidden_row_groups(&series, &row_of, &e, false), vec![(2, 3)]);
+        assert!(hit_row_listed(series.get("a2"), &e, false));
+        assert!(!hit_row_listed(series.get("b2"), &e, false));
+        assert!(hit_row_listed(None, &e, false));
+    }
+
+    #[test]
+    fn folding_shows_the_same_ability_once_when_cast_per_hit() {
+        let mut layout = ChipLayout::default();
+        let rows = layout.chips_by_slot_row.entry("s".into()).or_default();
+        let shield = |id: &str, home: bool| ChipInfo {
+            name: "Shield".into(),
+            icon_candidates: vec!["shield".into()],
+            ..chip(id, home)
+        };
+        rows.insert(0, vec![Some(shield("g1", true))]);
+        rows.insert(1, vec![Some(shield("g2", true))]);
+        rows.insert(2, vec![Some(shield("g3", true))]);
+        fold_hidden_rows(&mut layout, &[(0, 1), (0, 2)], &[10.0, 13.0, 16.0], None);
+        let first: Vec<_> = layout.chips("s", 0).unwrap().iter().flatten().collect();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].instance_id, "g1");
     }
 }

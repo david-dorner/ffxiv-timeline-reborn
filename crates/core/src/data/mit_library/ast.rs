@@ -131,20 +131,6 @@ pub fn mits() -> Vec<MitigationType> {
             ..MitigationType::base()
         },
         MitigationType {
-            id: "ast.the_bole".into(),
-            name: "The Bole".into(),
-            job: Job::AST,
-            cooldown_seconds: 1.0,
-            duration_seconds: 15.0,
-            mitigation_per_type: MitPerType::with_all(10.0),
-            affects: MitAffects::TargetOrSelf,
-            max_charges: 1,
-            mechanic: Mechanic::Mit,
-            wiki_url: "https://ffxiv.consolegameswiki.com/wiki/The_Bole".into(),
-            resource_effects: play(CARD_BOLE),
-            ..MitigationType::base()
-        },
-        MitigationType {
             id: "ast.the_arrow".into(),
             name: "The Arrow".into(),
             job: Job::AST,
@@ -161,6 +147,20 @@ pub fn mits() -> Vec<MitigationType> {
                 gcd_only: false,
             }),
             resource_effects: play(CARD_ARROW),
+            ..MitigationType::base()
+        },
+        MitigationType {
+            id: "ast.the_bole".into(),
+            name: "The Bole".into(),
+            job: Job::AST,
+            cooldown_seconds: 1.0,
+            duration_seconds: 15.0,
+            mitigation_per_type: MitPerType::with_all(10.0),
+            affects: MitAffects::TargetOrSelf,
+            max_charges: 1,
+            mechanic: Mechanic::Mit,
+            wiki_url: "https://ffxiv.consolegameswiki.com/wiki/The_Bole".into(),
+            resource_effects: play(CARD_BOLE),
             ..MitigationType::base()
         },
         MitigationType {

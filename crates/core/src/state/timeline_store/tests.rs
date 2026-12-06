@@ -61,6 +61,8 @@ fn boss_type_input(name: &str, base_damage: f64) -> BossTypeInput {
         boss_targetable: true,
         tank_buster: None,
         description: None,
+        alias: None,
+        multi_hit: None,
     }
 }
 
@@ -74,6 +76,7 @@ fn boss_instance_input(type_id: &str, effect_time: f64) -> BossInstanceInput {
         type_id: type_id.to_string(),
         effect_time,
         target_slot_ids: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -113,6 +116,7 @@ fn phase_add(s: &mut TimelineStore, start_time: f64, name: &str) -> Result<(), S
     s.add_phase(PhaseInput {
         start_time,
         name: name.to_string(),
+        kind: Default::default(),
     })
 }
 
@@ -139,6 +143,9 @@ fn boss_inst_raw(id: &str, type_id: &str, effect_time: f64) -> BossAbilityInstan
         target_slot_ids: Vec::new(),
         no_full_heal_slot_ids: Vec::new(),
         observed_damage: Vec::new(),
+        overrides: Default::default(),
+        label: None,
+        series: None,
     }
 }
 
@@ -152,6 +159,8 @@ fn boss_type_raw(id: &str, name: &str) -> BossAbilityType {
         boss_targetable: true,
         tank_buster: None,
         description: None,
+        alias: None,
+        multi_hit: None,
     }
 }
 
@@ -637,6 +646,8 @@ mod replace_boss_timeline {
                 boss_targetable: true,
                 tank_buster: None,
                 description: None,
+                alias: None,
+                multi_hit: None,
             }],
             boss_ability_instances: vec![
                 boss_inst_raw("imp-inst-1", "imp-type-1", 30.0),
@@ -644,6 +655,37 @@ mod replace_boss_timeline {
             ],
             phases: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_fight_grows_to_fit_the_last_hit_of_an_imported_series() {
+        use crate::domain::types::{HitSeries, SeriesHit};
+        let mut s = fresh_timeline();
+        s.set_fight_duration(300.0);
+        let mut payload = import_payload();
+        let mut late = boss_inst_raw("late", "imp-type-1", 595.0);
+        late.series = Some(HitSeries {
+            hit_spacing_sec: 2.0,
+            hits: (0..3)
+                .map(|i| SeriesHit {
+                    id: if i == 0 {
+                        "late".into()
+                    } else {
+                        format!("late{i}")
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        payload.boss_ability_instances.push(late);
+        s.replace_boss_timeline(&payload).unwrap();
+        assert_eq!(tl(&s).metadata.fight_duration_sec, 599.0);
+        let late = tl(&s)
+            .boss_ability_instances
+            .iter()
+            .find(|i| i.id == "late")
+            .unwrap();
+        assert_eq!(late.series.as_ref().unwrap().hits.len(), 3);
     }
 
     fn sorted_instance_ids(s: &TimelineStore) -> Vec<String> {
@@ -751,11 +793,13 @@ mod replace_boss_timeline {
                 id: "p1".to_string(),
                 start_time: 0.0,
                 name: "Imported 1".to_string(),
+                kind: Default::default(),
             },
             Phase {
                 id: "p2".to_string(),
                 start_time: 5000.0,
                 name: "Past cap".to_string(),
+                kind: Default::default(),
             },
         ];
         s.replace_boss_timeline(&payload).unwrap();
@@ -976,11 +1020,13 @@ mod phases_tests {
                 id: "p1".to_string(),
                 start_time: 0.0,
                 name: "Imported 1".to_string(),
+                kind: Default::default(),
             },
             Phase {
                 id: "p2".to_string(),
                 start_time: 220.0,
                 name: "Imported 2".to_string(),
+                kind: Default::default(),
             },
         ]);
         s.replace_boss_timeline(&imported).unwrap();
@@ -1593,6 +1639,8 @@ mod full_heal_flag_toggle_chip_no_full_heal {
                 boss_targetable: true,
                 tank_buster: None,
                 description: None,
+                alias: None,
+                multi_hit: None,
             })
             .unwrap();
         let inst_id = s
@@ -1600,6 +1648,7 @@ mod full_heal_flag_toggle_chip_no_full_heal {
                 type_id,
                 effect_time: 20.0,
                 target_slot_ids: vec![s0.clone()],
+                ..Default::default()
             })
             .unwrap();
         // s2 isn't hit -> no-op.
@@ -1907,7 +1956,10 @@ mod arc_contracts {
         // duplicate / empty names (add and update)
         assert_eq!(
             s.add_boss_ability_type(boss_type_input(" beta ", 0.0)),
-            Err(StoreError::DuplicateName("beta".to_string()))
+            Err(StoreError::DuplicateName {
+                name: "beta".to_string(),
+                tank_buster: false
+            })
         );
         assert_eq!(
             s.update_boss_ability_type(
@@ -1918,7 +1970,10 @@ mod arc_contracts {
                     ..Default::default()
                 }
             ),
-            Err(StoreError::DuplicateName("BETA".to_string()))
+            Err(StoreError::DuplicateName {
+                name: "BETA".to_string(),
+                tank_buster: false
+            })
         );
         assert_eq!(
             s.add_boss_ability_type(boss_type_input("", 0.0)),
@@ -1985,9 +2040,20 @@ mod arc_contracts {
 
     #[test]
     fn store_error_messages_have_the_expected_text() {
+        let duplicate = |tank_buster| {
+            StoreError::DuplicateName {
+                name: "Cleave".to_string(),
+                tank_buster,
+            }
+            .to_string()
+        };
         assert_eq!(
-            StoreError::DuplicateName("Cleave".to_string()).to_string(),
+            duplicate(false),
             "A boss ability named \"Cleave\" already exists in this timeline."
+        );
+        assert_eq!(
+            duplicate(true),
+            "A tank buster named \"Cleave\" already exists in this timeline."
         );
         assert_eq!(StoreError::EmptyName.to_string(), "Name is required.");
         let limit = |collection, cap| StoreError::LimitExceeded { collection, cap }.to_string();
@@ -3384,8 +3450,7 @@ mod tank_busters {
     }
 
     fn times(s: &TimelineStore, type_id: &str) -> Vec<f64> {
-        let mut t: Vec<f64> = tl(s)
-            .boss_ability_instances
+        let mut t: Vec<f64> = flat_hits(&tl(s).boss_ability_instances)
             .iter()
             .filter(|i| i.type_id == type_id)
             .map(|i| i.effect_time)
@@ -3395,7 +3460,7 @@ mod tank_busters {
     }
 
     #[test]
-    fn a_placement_of_a_multi_hit_buster_adds_one_instance_per_hit() {
+    fn a_placement_of_a_multi_hit_buster_adds_one_placement_owning_every_hit() {
         let mut s = fresh_timeline();
         let id = buster_type(
             &mut s,
@@ -3413,10 +3478,11 @@ mod tank_busters {
             })
             .expect("added");
         assert_eq!(times(&s, &id), [20.0, 25.0, 30.0]);
-        let hits: Vec<_> = tl(&s)
-            .boss_ability_instances
+        assert_eq!(tl(&s).boss_ability_instances.len(), 1);
+        let hits: Vec<_> = flat_hits(&tl(&s).boss_ability_instances)
             .iter()
             .filter(|i| i.type_id == id)
+            .cloned()
             .collect();
         assert!(hits.iter().all(|i| i.target_slot_ids == ["s1"]));
         assert_eq!(hits[0].id, first);
@@ -3503,5 +3569,1031 @@ mod tank_busters {
             (false, 8, 60.0)
         );
         assert_eq!(find(&s, &plain), None);
+    }
+}
+
+mod schema_extensions {
+    use super::*;
+    use crate::domain::types::{effective_type, resolve_boss_ability, PhaseKind};
+
+    fn buster_input(name: &str) -> BossTypeInput {
+        BossTypeInput {
+            target_pattern: TargetPattern::Targeted,
+            tank_buster: Some(TankBuster::DEFAULT),
+            ..boss_type_input(name, 100.0)
+        }
+    }
+
+    /// Every hit of the type's placements, a multi-hit placement flattened.
+    fn instances_of(s: &TimelineStore, type_id: &str) -> Vec<BossAbilityInstance> {
+        flat_hits(&tl(s).boss_ability_instances)
+            .iter()
+            .filter(|i| i.type_id == type_id)
+            .cloned()
+            .collect()
+    }
+
+    fn type_of(s: &TimelineStore, id: &str) -> BossAbilityType {
+        tl(s)
+            .boss_ability_types
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .expect("type")
+    }
+
+    // ── Feature 1: names are unique per kind ──
+
+    #[test]
+    fn a_buster_and_a_regular_ability_may_share_a_name() {
+        let mut s = fresh_timeline();
+        add_type(&mut s, "Cleave", 1.0);
+        let buster = s.add_boss_ability_type(buster_input(" cleave "));
+        assert!(buster.is_ok());
+        assert_eq!(
+            s.add_boss_ability_type(buster_input("CLEAVE")),
+            Err(StoreError::DuplicateName {
+                name: "CLEAVE".to_string(),
+                tank_buster: true
+            })
+        );
+        assert_eq!(
+            s.add_boss_ability_type(boss_type_input("Cleave", 2.0)),
+            Err(StoreError::DuplicateName {
+                name: "Cleave".to_string(),
+                tank_buster: false
+            })
+        );
+    }
+
+    #[test]
+    fn renaming_checks_only_the_types_of_the_same_kind() {
+        let mut s = fresh_timeline();
+        add_type(&mut s, "Cleave", 1.0);
+        let buster = s.add_boss_ability_type(buster_input("Smash")).unwrap();
+        let rename = |s: &mut TimelineStore, id: &str, name: &str| {
+            s.update_boss_ability_type(
+                id,
+                BossTypePatch {
+                    name: Some(name.to_string()),
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(rename(&mut s, &buster, "cleave"), Ok(()));
+        let other = s.add_boss_ability_type(buster_input("Other")).unwrap();
+        assert!(matches!(
+            rename(&mut s, &other, "Cleave"),
+            Err(StoreError::DuplicateName {
+                tank_buster: true,
+                ..
+            })
+        ));
+    }
+
+    // ── Feature 6: alias ──
+
+    #[test]
+    fn alias_is_set_cleared_and_clipped() {
+        let mut s = fresh_timeline();
+        let id = s
+            .add_boss_ability_type(BossTypeInput {
+                alias: Some("  Short  ".to_string()),
+                ..boss_type_input("Long Name", 1.0)
+            })
+            .unwrap();
+        assert_eq!(type_of(&s, &id).alias.as_deref(), Some("Short"));
+        let patch = |alias: &str| BossTypePatch {
+            alias: Some(alias.to_string()),
+            ..Default::default()
+        };
+        s.update_boss_ability_type(&id, patch("   ")).unwrap();
+        assert_eq!(type_of(&s, &id).alias, None);
+        s.update_boss_ability_type(&id, patch(&"x".repeat(MAX_NAME_LEN + 20)))
+            .unwrap();
+        assert_eq!(
+            utf16_len(type_of(&s, &id).alias.as_deref().unwrap()),
+            MAX_NAME_LEN
+        );
+        // Untouched by a patch that does not mention it.
+        s.update_boss_ability_type(&id, BossTypePatch::default())
+            .unwrap();
+        assert!(type_of(&s, &id).alias.is_some());
+    }
+
+    #[test]
+    fn aliases_need_not_be_unique() {
+        let mut s = fresh_timeline();
+        for name in ["A", "B"] {
+            s.add_boss_ability_type(BossTypeInput {
+                alias: Some("Same".to_string()),
+                ..boss_type_input(name, 1.0)
+            })
+            .unwrap();
+        }
+        assert_eq!(tl(&s).boss_ability_types.len(), 2);
+    }
+
+    // ── Feature 8: multi-hit regular abilities ──
+
+    fn multi_hit_type(s: &mut TimelineStore, hits: u8, spacing: f64) -> String {
+        s.add_boss_ability_type(BossTypeInput {
+            multi_hit: Some(MultiHit {
+                hits,
+                hit_spacing_sec: spacing,
+            }),
+            ..boss_type_input("Flurry", 100.0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_multi_hit_ability_adds_spaced_follow_ups_with_the_same_targets() {
+        let mut s = fresh_timeline();
+        let id = multi_hit_type(&mut s, 3, 4.0);
+        let first = s
+            .add_boss_ability_instance(BossInstanceInput {
+                type_id: id.clone(),
+                effect_time: 10.0,
+                target_slot_ids: vec!["x".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        let got = instances_of(&s, &id);
+        let times: Vec<f64> = got.iter().map(|i| i.effect_time).collect();
+        assert_eq!(times, vec![10.0, 14.0, 18.0]);
+        assert_eq!(got[0].id, first);
+        assert!(got.iter().all(|i| i.target_slot_ids == ["x"]));
+    }
+
+    #[test]
+    fn follow_up_hits_stop_at_the_fight_end() {
+        let mut s = fresh_timeline();
+        let id = multi_hit_type(&mut s, 5, 10.0);
+        let end = tl(&s).metadata.fight_duration_sec;
+        add_instance(&mut s, &id, end - 15.0);
+        let times: Vec<f64> = instances_of(&s, &id)
+            .iter()
+            .map(|i| i.effect_time)
+            .collect();
+        assert_eq!(times, vec![end - 15.0, end - 5.0]);
+    }
+
+    #[test]
+    fn the_add_time_series_overrides_the_types_and_is_clamped() {
+        let mut s = fresh_timeline();
+        let single = add_type(&mut s, "Single", 1.0);
+        s.add_boss_ability_instance(BossInstanceInput {
+            hits: Some(3),
+            hit_spacing_sec: Some(5.0),
+            ..boss_instance_input(&single, 20.0)
+        })
+        .unwrap();
+        let times: Vec<f64> = instances_of(&s, &single)
+            .iter()
+            .map(|i| i.effect_time)
+            .collect();
+        assert_eq!(times, vec![20.0, 25.0, 30.0]);
+
+        let multi = multi_hit_type(&mut s, 2, 3.0);
+        s.add_boss_ability_instance(BossInstanceInput {
+            hits: Some(1),
+            ..boss_instance_input(&multi, 40.0)
+        })
+        .unwrap();
+        assert_eq!(instances_of(&s, &multi).len(), 1);
+        s.add_boss_ability_instance(BossInstanceInput {
+            hits: Some(200),
+            hit_spacing_sec: Some(0.0),
+            ..boss_instance_input(&multi, 60.0)
+        })
+        .unwrap();
+        // Clamped to 8 hits one second apart.
+        assert_eq!(instances_of(&s, &multi).len(), 1 + 8);
+    }
+
+    #[test]
+    fn multi_hit_is_dropped_for_one_hit_and_ignored_on_busters() {
+        let mut s = fresh_timeline();
+        let one = multi_hit_type(&mut s, 1, 3.0);
+        assert_eq!(type_of(&s, &one).multi_hit, None);
+        let buster = s
+            .add_boss_ability_type(BossTypeInput {
+                multi_hit: Some(MultiHit {
+                    hits: 3,
+                    hit_spacing_sec: 3.0,
+                }),
+                ..buster_input("Smash")
+            })
+            .unwrap();
+        assert_eq!(type_of(&s, &buster).multi_hit, None);
+        s.update_boss_ability_type(
+            &buster,
+            BossTypePatch {
+                multi_hit: Some(MultiHit {
+                    hits: 3,
+                    hit_spacing_sec: 3.0,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(type_of(&s, &buster).multi_hit, None);
+
+        let plain = add_type(&mut s, "Plain", 1.0);
+        s.update_boss_ability_type(
+            &plain,
+            BossTypePatch {
+                multi_hit: Some(MultiHit {
+                    hits: 99,
+                    hit_spacing_sec: 3.0,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(type_of(&s, &plain).multi_hit.map(|m| m.hits), Some(8));
+        s.update_boss_ability_type(
+            &plain,
+            BossTypePatch {
+                multi_hit: Some(MultiHit {
+                    hits: 1,
+                    hit_spacing_sec: 3.0,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(type_of(&s, &plain).multi_hit, None);
+    }
+
+    // ── Feature 2: instance overrides ──
+
+    #[test]
+    fn overrides_equal_to_the_type_are_stored_as_absent() {
+        let mut s = fresh_timeline();
+        let id = add_type(&mut s, "Blast", 1000.0);
+        let inst = s
+            .add_boss_ability_instance(BossInstanceInput {
+                overrides: BossInstanceOverrides {
+                    base_damage: Some(1000.0),
+                    damage_type: Some(DamageType::Physical),
+                    target_pattern: Some(TargetPattern::Raidwide),
+                    boss_targetable: Some(true),
+                    all_tanks: Some(false),
+                },
+                ..boss_instance_input(&id, 5.0)
+            })
+            .unwrap();
+        let got = &instances_of(&s, &id)[0];
+        assert_eq!(got.id, inst);
+        // Only the physical damage type differs from the type; all_tanks is buster-only.
+        assert_eq!(
+            got.overrides,
+            BossInstanceOverrides {
+                damage_type: Some(DamageType::Physical),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_raidwide_override_on_a_buster_is_dropped_and_damage_is_clamped() {
+        let mut s = fresh_timeline();
+        let id = s.add_boss_ability_type(buster_input("Smash")).unwrap();
+        s.add_boss_ability_instance(BossInstanceInput {
+            overrides: BossInstanceOverrides {
+                base_damage: Some(-5.0),
+                target_pattern: Some(TargetPattern::Raidwide),
+                all_tanks: Some(false),
+                ..Default::default()
+            },
+            ..boss_instance_input(&id, 5.0)
+        })
+        .unwrap();
+        assert_eq!(
+            instances_of(&s, &id)[0].overrides,
+            BossInstanceOverrides {
+                base_damage: Some(0.0),
+                all_tanks: Some(false),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn follow_up_hits_copy_the_overrides() {
+        let mut s = fresh_timeline();
+        let id = multi_hit_type(&mut s, 3, 2.0);
+        s.add_boss_ability_instance(BossInstanceInput {
+            overrides: BossInstanceOverrides {
+                base_damage: Some(7.0),
+                ..Default::default()
+            },
+            ..boss_instance_input(&id, 5.0)
+        })
+        .unwrap();
+        let got = instances_of(&s, &id);
+        assert_eq!(got.len(), 3);
+        assert!(got.iter().all(|i| i.overrides.base_damage == Some(7.0)));
+    }
+
+    #[test]
+    fn updating_overrides_replaces_and_normalises_them() {
+        let mut s = fresh_timeline();
+        let id = add_type(&mut s, "Blast", 1000.0);
+        let inst = add_instance(&mut s, &id, 5.0);
+        s.update_boss_ability_instance(
+            &inst,
+            BossInstancePatch {
+                overrides: Some(BossInstanceOverrides {
+                    base_damage: Some(250.4),
+                    boss_targetable: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let got = &instances_of(&s, &id)[0];
+        assert_eq!(got.overrides.base_damage, Some(250.0));
+        assert_eq!(got.overrides.boss_targetable, Some(false));
+        // Resolved values follow the overrides; the type is untouched.
+        let ty = type_of(&s, &id);
+        let r = resolve_boss_ability(got, &ty);
+        assert_eq!((r.damage, r.boss_targetable), (250.0, false));
+        assert_eq!(ty.base_damage, 1000.0);
+        // An empty replacement clears them.
+        s.update_boss_ability_instance(
+            &inst,
+            BossInstancePatch {
+                overrides: Some(BossInstanceOverrides::default()),
+                ..Default::default()
+            },
+        );
+        assert!(instances_of(&s, &id)[0].overrides.is_empty());
+        assert!(matches!(
+            effective_type(&instances_of(&s, &id)[0], &ty),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    // ── Feature 5: custom order ──
+
+    #[test]
+    fn reordering_types_is_one_document_change_and_ignores_bad_indices() {
+        let mut s = fresh_timeline();
+        for n in ["A", "B", "C"] {
+            add_type(&mut s, n, 1.0);
+        }
+        let names = |s: &TimelineStore| -> Vec<String> {
+            tl(s)
+                .boss_ability_types
+                .iter()
+                .map(|t| t.name.clone())
+                .collect()
+        };
+        let original = s.timeline().cloned().unwrap();
+        s.reorder_boss_ability_type(0, 2);
+        assert_eq!(names(&s), ["B", "C", "A"]);
+        assert!(!Arc::ptr_eq(&original, s.timeline().unwrap()));
+        s.reorder_boss_ability_type(2, 0);
+        assert_eq!(names(&s), ["A", "B", "C"]);
+        let before = s.timeline().cloned().unwrap();
+        s.reorder_boss_ability_type(1, 1);
+        s.reorder_boss_ability_type(1, 9);
+        s.reorder_boss_ability_type(9, 0);
+        assert!(Arc::ptr_eq(&before, s.timeline().unwrap()));
+    }
+
+    // ── Feature 10: intermissions ──
+
+    fn add_kind(s: &mut TimelineStore, start: f64, name: &str, kind: PhaseKind) {
+        s.add_phase(PhaseInput {
+            start_time: start,
+            name: name.to_string(),
+            kind,
+        })
+        .expect("phase added");
+    }
+
+    fn phase_names(s: &TimelineStore) -> Vec<String> {
+        phases(s).iter().map(|p| p.name.clone()).collect()
+    }
+
+    #[test]
+    fn an_intermission_on_an_empty_list_seeds_phase_1_first() {
+        let mut s = fresh_timeline();
+        add_kind(&mut s, 100.0, "", PhaseKind::Intermission);
+        assert_eq!(phase_names(&s), ["Phase 1", "Intermission 1"]);
+        assert_eq!(phases(&s)[0].kind, PhaseKind::Phase);
+        assert_eq!(phases(&s)[1].kind, PhaseKind::Intermission);
+    }
+
+    #[test]
+    fn default_names_count_each_kind_separately() {
+        let mut s = fresh_timeline();
+        add_kind(&mut s, 100.0, "", PhaseKind::Phase);
+        add_kind(&mut s, 200.0, "", PhaseKind::Intermission);
+        add_kind(&mut s, 300.0, "", PhaseKind::Phase);
+        add_kind(&mut s, 400.0, "", PhaseKind::Intermission);
+        assert_eq!(
+            phase_names(&s),
+            [
+                "Phase 1",
+                "Phase 2",
+                "Intermission 1",
+                "Phase 3",
+                "Intermission 2"
+            ]
+        );
+        let id = phases(&s)[3].id.clone();
+        s.rename_phase(&id, "  ");
+        assert_eq!(phase_names(&s)[3], "Phase 3");
+    }
+
+    #[test]
+    fn set_phase_kind_renames_default_names_only_and_pins_the_first() {
+        let mut s = fresh_timeline();
+        add_kind(&mut s, 100.0, "", PhaseKind::Phase);
+        add_kind(&mut s, 200.0, "Adds", PhaseKind::Phase);
+        let [first, second, third] = [0, 1, 2].map(|i| phases(&s)[i].id.clone());
+        assert!(is_phase_rejected(
+            &s.set_phase_kind(&first, PhaseKind::Intermission)
+        ));
+        s.set_phase_kind(&second, PhaseKind::Intermission).unwrap();
+        s.set_phase_kind(&third, PhaseKind::Intermission).unwrap();
+        assert_eq!(phase_names(&s), ["Phase 1", "Intermission 1", "Adds"]);
+        assert_eq!(phases(&s)[2].kind, PhaseKind::Intermission);
+        s.set_phase_kind(&second, PhaseKind::Phase).unwrap();
+        assert_eq!(phase_names(&s)[1], "Phase 2");
+    }
+}
+
+// ─── Pasting a copied placement ──────────────────────────────────────────────
+
+mod paste {
+    use super::*;
+    use crate::state::clipboard::{Clipboard, ClipboardItem};
+
+    fn boss_item(s: &TimelineStore, id: &str) -> ClipboardItem {
+        ClipboardItem::Boss(
+            tl(s)
+                .boss_ability_instances
+                .iter()
+                .find(|i| i.id == id)
+                .cloned()
+                .unwrap(),
+        )
+    }
+
+    fn mit_item(s: &TimelineStore, id: &str) -> ClipboardItem {
+        ClipboardItem::Mit(
+            tl(s)
+                .mitigation_instances
+                .iter()
+                .find(|m| m.id == id)
+                .cloned()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_boss_copy_keeps_overrides_and_targets_and_is_selected() {
+        let mut s = fresh_timeline();
+        let ty = add_type(&mut s, "Hit", 1000.0);
+        let src = s
+            .add_boss_ability_instance(BossInstanceInput {
+                type_id: ty.clone(),
+                effect_time: 20.0,
+                target_slot_ids: vec![roster_slot_id(&s, 0)],
+                overrides: BossInstanceOverrides {
+                    base_damage: Some(5000.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let item = boss_item(&s, &src);
+        let at = Clipboard::new(item.clone()).next_time;
+        assert_eq!(at, 21.0);
+        let pasted = s.paste_clipboard_item(&item, at).unwrap().unwrap();
+        assert_eq!(pasted.effect_time, 21.0);
+        let copy = tl(&s)
+            .boss_ability_instances
+            .iter()
+            .find(|i| i.id == pasted.id)
+            .unwrap();
+        assert_ne!(copy.id, src);
+        assert_eq!(copy.overrides.base_damage, Some(5000.0));
+        assert_eq!(copy.target_slot_ids, vec![roster_slot_id(&s, 0)]);
+        assert_eq!(
+            s.selected_instance(),
+            sel(SelectedKind::Boss, &pasted.id).as_ref()
+        );
+    }
+
+    #[test]
+    fn a_boss_paste_adds_no_follow_up_hits() {
+        let mut s = fresh_timeline();
+        let id = s
+            .add_boss_ability_type(BossTypeInput {
+                multi_hit: Some(MultiHit {
+                    hits: 3,
+                    hit_spacing_sec: 4.0,
+                }),
+                ..boss_type_input("Flurry", 100.0)
+            })
+            .unwrap();
+        let src = add_instance(&mut s, &id, 10.0);
+        let before = tl(&s).boss_ability_instances.len();
+        let item = boss_item(&s, &src);
+        s.paste_clipboard_item(&item, 11.0).unwrap().unwrap();
+        assert_eq!(tl(&s).boss_ability_instances.len(), before + 1);
+    }
+
+    #[test]
+    fn a_mitigation_copy_keeps_its_fields_on_the_same_slot() {
+        let mut s = fresh_timeline();
+        let slot = roster_slot_id(&s, 0);
+        let src = add_mit(&mut s, RAMPART, &slot, 30.0);
+        seed(&mut s, |d| {
+            let m = d
+                .mitigation_instances
+                .iter_mut()
+                .find(|m| m.id == src)
+                .unwrap();
+            m.end_after_seconds = Some(7.0);
+            m.crit = true;
+        });
+        let item = mit_item(&s, &src);
+        let pasted = s.paste_clipboard_item(&item, 31.0).unwrap().unwrap();
+        let copy = tl(&s)
+            .mitigation_instances
+            .iter()
+            .find(|m| m.id == pasted.id)
+            .unwrap();
+        assert_eq!(copy.player_slot_id, slot);
+        assert_eq!(copy.effect_time, 31.0);
+        assert_eq!(copy.end_after_seconds, Some(7.0));
+        assert!(copy.crit);
+        assert_eq!(
+            s.selected_instance(),
+            sel(SelectedKind::Mit, &pasted.id).as_ref()
+        );
+    }
+
+    #[test]
+    fn the_paste_time_is_clamped_to_the_legal_range() {
+        let mut s = fresh_timeline();
+        let end = tl(&s).metadata.fight_duration_sec;
+        let slot = roster_slot_id(&s, 0);
+        let ty = add_type(&mut s, "Hit", 1000.0);
+        let boss = add_instance(&mut s, &ty, 5.0);
+        let boss_item = boss_item(&s, &boss);
+        let late = s
+            .paste_clipboard_item(&boss_item, end + 50.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(late.effect_time, end);
+        let early = s.paste_clipboard_item(&boss_item, -3.0).unwrap().unwrap();
+        assert_eq!(early.effect_time, 0.0);
+
+        let mit = add_mit(&mut s, RAMPART, &slot, 5.0);
+        let mit_item = mit_item(&s, &mit);
+        let late = s
+            .paste_clipboard_item(&mit_item, end + 50.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(late.effect_time, end);
+        // Without a pre-pull section a mitigation cannot go before the pull.
+        let early = s.paste_clipboard_item(&mit_item, -3.0).unwrap().unwrap();
+        assert_eq!(early.effect_time, 0.0);
+    }
+
+    #[test]
+    fn a_paste_is_one_undo_step() {
+        let mut s = fresh_timeline();
+        let mut history = History::new();
+        let ty = add_type(&mut s, "Hit", 1000.0);
+        let src = add_instance(&mut s, &ty, 10.0);
+        history.sync(s.timeline());
+        let before = history.past().len();
+        let item = boss_item(&s, &src);
+        s.paste_clipboard_item(&item, 11.0).unwrap().unwrap();
+        history.sync(s.timeline());
+        assert_eq!(history.past().len(), before + 1);
+        history.undo(&mut s);
+        assert_eq!(tl(&s).boss_ability_instances.len(), 1);
+    }
+
+    #[test]
+    fn an_item_of_a_missing_type_is_not_pasted() {
+        let mut s = fresh_timeline();
+        let ty = add_type(&mut s, "Hit", 1000.0);
+        let src = add_instance(&mut s, &ty, 10.0);
+        let item = boss_item(&s, &src);
+        s.remove_boss_ability_instance(&src);
+        s.remove_boss_ability_type(&ty);
+        assert_eq!(s.paste_clipboard_item(&item, 11.0).unwrap(), None);
+    }
+}
+
+mod hit_series_placements {
+    use super::*;
+    use crate::domain::hit_series::{hits_of, series_shape};
+    use crate::state::clipboard::ClipboardItem;
+
+    /// A raidwide type whose placements are `hits` hits `spacing` apart.
+    fn series_type(s: &mut TimelineStore, hits: u8, spacing: f64) -> String {
+        s.add_boss_ability_type(BossTypeInput {
+            multi_hit: Some(MultiHit {
+                hits,
+                hit_spacing_sec: spacing,
+            }),
+            ..boss_type_input("Flurry", 1000.0)
+        })
+        .unwrap()
+    }
+
+    fn placement(s: &TimelineStore) -> &BossAbilityInstance {
+        &tl(s).boss_ability_instances[0]
+    }
+
+    fn hit_times(s: &TimelineStore) -> Vec<f64> {
+        hits_of(placement(s))
+            .iter()
+            .map(|h| h.effect_time)
+            .collect()
+    }
+
+    fn hit_id(s: &TimelineStore, index: usize) -> String {
+        placement(s).series.as_ref().unwrap().hits[index].id.clone()
+    }
+
+    #[test]
+    fn a_multi_hit_placement_is_one_entry_owning_its_hits() {
+        let mut s = fresh_timeline();
+        let ty = series_type(&mut s, 3, 3.0);
+        let id = add_instance(&mut s, &ty, 10.0);
+        assert_eq!(tl(&s).boss_ability_instances.len(), 1);
+        let p = placement(&s);
+        assert_eq!(p.id, id);
+        let series = p.series.as_ref().unwrap();
+        assert_eq!(series.hits.len(), 3);
+        assert_eq!(series.hits[0].id, id);
+        assert_ne!(series.hits[1].id, series.hits[2].id);
+        assert_eq!(hit_times(&s), [10.0, 13.0, 16.0]);
+        let shape = series_shape(p).unwrap();
+        assert_eq!((shape.hits, shape.hit_spacing_sec), (3, 3.0));
+    }
+
+    #[test]
+    fn resizing_grows_shrinks_and_collapses_the_series() {
+        let mut s = fresh_timeline();
+        let ty = add_type(&mut s, "Single", 1000.0);
+        let id = add_instance(&mut s, &ty, 10.0);
+        s.update_boss_series(
+            &id,
+            BossSeriesPatch {
+                hits: Some(4),
+                hit_spacing_sec: Some(5.0),
+            },
+        );
+        assert_eq!(hit_times(&s), [10.0, 15.0, 20.0, 25.0]);
+        s.update_boss_series(
+            &id,
+            BossSeriesPatch {
+                hits: Some(2),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hit_times(&s), [10.0, 15.0]);
+        s.update_boss_series(
+            &id,
+            BossSeriesPatch {
+                hit_spacing_sec: Some(8.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hit_times(&s), [10.0, 18.0]);
+        s.update_boss_series(
+            &id,
+            BossSeriesPatch {
+                hits: Some(1),
+                ..Default::default()
+            },
+        );
+        assert!(placement(&s).series.is_none());
+        assert_eq!(placement(&s).id, id);
+    }
+
+    #[test]
+    fn growing_stops_at_the_fight_end() {
+        let mut s = fresh_timeline();
+        let ty = add_type(&mut s, "Single", 1000.0);
+        let end = tl(&s).metadata.fight_duration_sec;
+        let id = add_instance(&mut s, &ty, end - 7.0);
+        s.update_boss_series(
+            &id,
+            BossSeriesPatch {
+                hits: Some(5),
+                hit_spacing_sec: Some(3.0),
+            },
+        );
+        assert_eq!(hit_times(&s), [end - 7.0, end - 4.0, end - 1.0]);
+    }
+
+    #[test]
+    fn one_hit_takes_its_own_overrides_label_and_offset() {
+        let mut s = fresh_timeline();
+        let ty = series_type(&mut s, 3, 3.0);
+        add_instance(&mut s, &ty, 10.0);
+        let second = hit_id(&s, 1);
+        s.update_series_hit(
+            &second,
+            SeriesHitPatch {
+                offset_sec: Some(Some(5.0)),
+                label: Some("  Big one ".into()),
+                overrides: Some(BossInstanceOverrides {
+                    base_damage: Some(4000.0),
+                    // Same as the type: dropped.
+                    damage_type: Some(DamageType::Magical),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let hits = hits_of(placement(&s));
+        assert_eq!(hits[1].effect_time, 15.0);
+        assert_eq!(hits[1].label.as_deref(), Some("Big one"));
+        assert_eq!(
+            hits[1].overrides,
+            BossInstanceOverrides {
+                base_damage: Some(4000.0),
+                ..Default::default()
+            }
+        );
+        assert!(hits[0].overrides.is_empty() && hits[2].overrides.is_empty());
+        // The first hit never moves on its own.
+        let first = hit_id(&s, 0);
+        s.update_series_hit(
+            &first,
+            SeriesHitPatch {
+                offset_sec: Some(Some(4.0)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hit_times(&s), [10.0, 15.0, 16.0]);
+        // Back to the spacing.
+        s.update_series_hit(
+            &second,
+            SeriesHitPatch {
+                offset_sec: Some(None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hit_times(&s), [10.0, 13.0, 16.0]);
+    }
+
+    #[test]
+    fn a_hit_override_matching_the_placement_is_dropped() {
+        let mut s = fresh_timeline();
+        let ty = series_type(&mut s, 2, 3.0);
+        let id = add_instance(&mut s, &ty, 10.0);
+        s.update_boss_ability_instance(
+            &id,
+            BossInstancePatch {
+                overrides: Some(BossInstanceOverrides {
+                    base_damage: Some(2000.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let second = hit_id(&s, 1);
+        s.update_series_hit(
+            &second,
+            SeriesHitPatch {
+                overrides: Some(BossInstanceOverrides {
+                    base_damage: Some(2000.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let series = placement(&s).series.as_ref().unwrap();
+        assert!(series.hits[1].overrides.is_empty());
+        assert!(hits_of(placement(&s))
+            .iter()
+            .all(|h| h.overrides.base_damage == Some(2000.0)));
+    }
+
+    #[test]
+    fn moving_a_series_moves_every_hit_and_keeps_the_last_by_the_end() {
+        let mut s = fresh_timeline();
+        let ty = series_type(&mut s, 3, 3.0);
+        let id = add_instance(&mut s, &ty, 10.0);
+        let second = hit_id(&s, 1);
+        s.update_boss_ability_instance(
+            &second,
+            BossInstancePatch {
+                effect_time: Some(30.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hit_times(&s), [30.0, 33.0, 36.0]);
+        let end = tl(&s).metadata.fight_duration_sec;
+        s.update_boss_ability_instance(
+            &id,
+            BossInstancePatch {
+                effect_time: Some(end),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hit_times(&s), [end - 6.0, end - 3.0, end]);
+    }
+
+    #[test]
+    fn removing_by_any_hit_id_removes_the_whole_entry_and_its_selection() {
+        let mut s = fresh_timeline();
+        let ty = series_type(&mut s, 3, 3.0);
+        add_instance(&mut s, &ty, 10.0);
+        let third = hit_id(&s, 2);
+        s.select_boss_instance(&third);
+        s.remove_boss_ability_instance(&third);
+        assert!(tl(&s).boss_ability_instances.is_empty());
+        assert_eq!(s.selected_instance(), None);
+    }
+
+    #[test]
+    fn the_full_heal_flag_of_a_later_hit_is_kept_on_that_hit() {
+        let mut s = fresh_timeline();
+        let ty = series_type(&mut s, 3, 3.0);
+        add_instance(&mut s, &ty, 10.0);
+        let slot = roster_slot_id(&s, 0);
+        s.toggle_chip_no_full_heal(13.0, &slot);
+        let series = placement(&s).series.as_ref().unwrap();
+        assert!(series.hits[0].no_full_heal_slot_ids.is_empty());
+        assert_eq!(
+            series.hits[1].no_full_heal_slot_ids,
+            std::slice::from_ref(&slot)
+        );
+        assert!(placement(&s).no_full_heal_slot_ids.is_empty());
+        s.toggle_chip_no_full_heal(13.0, &slot);
+        let series = placement(&s).series.as_ref().unwrap();
+        assert!(series.hits[1].no_full_heal_slot_ids.is_empty());
+    }
+
+    #[test]
+    fn pasting_a_series_copies_every_hit_under_fresh_ids() {
+        let mut s = fresh_timeline();
+        let ty = series_type(&mut s, 3, 3.0);
+        add_instance(&mut s, &ty, 10.0);
+        let second = hit_id(&s, 1);
+        s.update_series_hit(
+            &second,
+            SeriesHitPatch {
+                label: Some("Two".into()),
+                ..Default::default()
+            },
+        );
+        let item = ClipboardItem::Boss(placement(&s).clone());
+        let end = tl(&s).metadata.fight_duration_sec;
+        let pasted = s.paste_clipboard_item(&item, end).unwrap().unwrap();
+        assert_eq!(pasted.effect_time, end - 6.0);
+        let copy = &tl(&s).boss_ability_instances[1];
+        let hits = hits_of(copy);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].id, pasted.id);
+        assert_eq!(hits[1].label.as_deref(), Some("Two"));
+        let src_ids: HashSet<String> = hits_of(placement(&s)).into_iter().map(|h| h.id).collect();
+        assert!(hits.iter().all(|h| !src_ids.contains(&h.id)));
+    }
+
+    #[test]
+    fn shortening_the_fight_drops_the_hits_past_the_end() {
+        let mut s = fresh_timeline();
+        let ty = series_type(&mut s, 3, 10.0);
+        add_instance(&mut s, &ty, 100.0);
+        s.set_fight_duration(115.0);
+        assert_eq!(hit_times(&s), [100.0, 110.0]);
+        s.set_fight_duration(105.0);
+        assert!(placement(&s).series.is_none());
+    }
+
+    #[test]
+    fn series_edits_are_undoable() {
+        let mut s = fresh_timeline();
+        let ty = series_type(&mut s, 3, 3.0);
+        let id = add_instance(&mut s, &ty, 10.0);
+        let mut history = History::new();
+        history.sync(s.timeline());
+        s.update_boss_series(
+            &id,
+            BossSeriesPatch {
+                hits: Some(5),
+                ..Default::default()
+            },
+        );
+        history.sync(s.timeline());
+        let third = hit_id(&s, 2);
+        s.update_series_hit(
+            &third,
+            SeriesHitPatch {
+                label: Some("Third".into()),
+                ..Default::default()
+            },
+        );
+        history.sync(s.timeline());
+        history.undo(&mut s);
+        assert_eq!(hits_of(placement(&s))[2].label, None);
+        assert_eq!(hit_times(&s).len(), 5);
+        history.undo(&mut s);
+        assert_eq!(hit_times(&s), [10.0, 13.0, 16.0]);
+        history.redo(&mut s);
+        assert_eq!(hit_times(&s).len(), 5);
+    }
+
+    #[test]
+    fn a_new_placement_takes_the_hits_and_spacing_asked_for() {
+        let mut s = fresh_timeline();
+        let ty = s
+            .add_boss_ability_type(BossTypeInput {
+                target_pattern: TargetPattern::Targeted,
+                tank_buster: Some(TankBuster {
+                    all_tanks: true,
+                    hits: 3,
+                    hit_spacing_sec: 3.0,
+                }),
+                ..boss_type_input("Buster", 1000.0)
+            })
+            .unwrap();
+        s.add_boss_ability_instance(BossInstanceInput {
+            hits: Some(2),
+            hit_spacing_sec: Some(5.0),
+            ..boss_instance_input(&ty, 10.0)
+        })
+        .unwrap();
+        assert_eq!(hit_times(&s), [10.0, 15.0]);
+    }
+
+    #[test]
+    fn a_hit_can_land_on_targets_of_its_own() {
+        let mut s = fresh_timeline();
+        let ty = s
+            .add_boss_ability_type(BossTypeInput {
+                target_pattern: TargetPattern::Targeted,
+                multi_hit: Some(MultiHit {
+                    hits: 3,
+                    hit_spacing_sec: 3.0,
+                }),
+                ..boss_type_input("Flurry", 1000.0)
+            })
+            .unwrap();
+        let (a, b) = (roster_slot_id(&s, 0), roster_slot_id(&s, 5));
+        s.add_boss_ability_instance(BossInstanceInput {
+            target_slot_ids: vec![a.clone()],
+            ..boss_instance_input(&ty, 10.0)
+        })
+        .unwrap();
+        let third = hit_id(&s, 2);
+        let set = |s: &mut TimelineStore, targets: Option<Vec<String>>| {
+            s.update_series_hit(
+                &third,
+                SeriesHitPatch {
+                    target_slot_ids: Some(targets),
+                    ..Default::default()
+                },
+            );
+        };
+        // The third hit hits someone else.
+        set(&mut s, Some(vec![b.clone()]));
+        let targets: Vec<Vec<String>> = hits_of(placement(&s))
+            .into_iter()
+            .map(|h| h.target_slot_ids)
+            .collect();
+        assert_eq!(targets, [vec![a.clone()], vec![a.clone()], vec![b.clone()]]);
+        // Targets equal to the placement's are not kept as the hit's own.
+        set(&mut s, Some(vec![a.clone()]));
+        assert_eq!(
+            placement(&s).series.as_ref().unwrap().hits[2].target_slot_ids,
+            None
+        );
+        set(&mut s, Some(vec![b.clone()]));
+        set(&mut s, None);
+        assert_eq!(
+            placement(&s).series.as_ref().unwrap().hits[2].target_slot_ids,
+            None
+        );
+        // A copy keeps the hit's own targets.
+        set(&mut s, Some(vec![b.clone()]));
+        let item = ClipboardItem::Boss(placement(&s).clone());
+        let pasted = s.paste_clipboard_item(&item, 40.0).unwrap().unwrap();
+        let copy = tl(&s)
+            .boss_ability_instances
+            .iter()
+            .find(|i| i.id == pasted.id)
+            .unwrap();
+        assert_eq!(hits_of(copy)[2].target_slot_ids, [b]);
     }
 }

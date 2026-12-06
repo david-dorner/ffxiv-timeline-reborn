@@ -15,11 +15,13 @@ mod barrier_status;
 mod crit;
 mod death_trigger;
 mod forms;
+mod instance_overrides;
 mod overrides;
 mod part1;
 mod part2;
 mod part3;
 mod part4;
+mod stack_split;
 mod tank_buster;
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
@@ -41,6 +43,8 @@ fn boss_type() -> BossAbilityType {
         boss_targetable: true,
         tank_buster: None,
         description: None,
+        alias: None,
+        multi_hit: None,
     }
 }
 
@@ -53,6 +57,9 @@ fn boss_instance() -> BossAbilityInstance {
         target_slot_ids: vec![],
         no_full_heal_slot_ids: vec![],
         observed_damage: vec![],
+        overrides: Default::default(),
+        label: None,
+        series: None,
     }
 }
 

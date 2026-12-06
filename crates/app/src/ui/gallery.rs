@@ -25,17 +25,21 @@ use gpui_component::{
 
 use super::{
     anim,
-    buttons::ButtonKind,
-    checkbox::Checkbox,
+    buttons::{ButtonKind, ButtonSize},
+    checkbox::{Checkbox, Radio},
     controls::{AppButton, ButtonLook},
     drag::DragBar,
-    fields::{is_text_editing, DraftEvent, FieldLook, NumberField, TextField, TimecodeField},
+    fields::{
+        field_label, is_text_editing, DraftEvent, FieldLook, NumberField, TextField, TimecodeField,
+    },
     icons::{self, job_icon, mit_icon, IconName},
     menubar::{Menu, MenuBar, MenuBarIconButton, MenuBarUpdateButton, MenuEntry},
-    modal::{form_actions, modal_field, modal_header, Modal},
+    modal::{form_actions, modal_field, modal_header, popover_header, Modal},
+    panels::boss_abilities::select::{SelectField, SelectLook},
+    slider::{Slider, SliderChanged},
     text::{letter_spaced_upper, text_shadow},
     theme::{self, rgb_hex},
-    toggle::{editor_view_toggle_bar, ToolbarToggle},
+    toggle::{editor_view_toggle_bar, Segmented, ToolbarToggle},
 };
 
 actions!(gallery, [PressF6]);
@@ -99,6 +103,13 @@ pub struct Gallery {
     select: Entity<SelectState<Vec<&'static str>>>,
     table: Entity<TableState<DemoTable>>,
     drag: Entity<DragBar>,
+    compact_field: Entity<TextField>,
+    select_regular: Entity<SelectField>,
+    select_compact: Entity<SelectField>,
+    slider: Entity<Slider>,
+    segment: usize,
+    radio: usize,
+    radio_focus: [FocusHandle; 2],
     checked: bool,
     view: usize,
     page: usize,
@@ -185,6 +196,13 @@ impl Gallery {
         let phase_name = cx
             .new(|cx| TextField::new_text("Phase 2", FieldLook::Form, window, cx).bubble_escape());
         let hex = cx.new(|cx| TextField::new_text("#44aa88", FieldLook::Form, window, cx));
+        let compact_field =
+            cx.new(|cx| TextField::new_text("Compact field", FieldLook::Compact, window, cx));
+        let options = ["Tank", "Healer", "Melee DPS"];
+        let select_regular = cx.new(|cx| SelectField::new(&options, 0, SelectLook::Regular, cx));
+        let select_compact = cx.new(|cx| SelectField::new(&options, 1, SelectLook::Compact, cx));
+        let slider =
+            cx.new(|cx| Slider::new("gallery-slider", "Icon size", (16.0, 50.0), 30.0, cx));
         let plain = cx.new(|cx| InputState::new(window, cx).placeholder("Raw kit Input"));
         let area = cx.new(|cx| TextareaState::new(window, cx).placeholder("Textarea"));
         let color = cx.new(|cx| {
@@ -274,6 +292,10 @@ impl Gallery {
                     cx.notify();
                 },
             ),
+            cx.subscribe(&slider, |this, _, ev: &SliderChanged, cx| {
+                this.log = format!("slider: {}", ev.0).into();
+                cx.notify();
+            }),
             cx.subscribe(
                 &select,
                 |this, _, ev: &SelectEvent<Vec<&'static str>>, cx| {
@@ -306,6 +328,13 @@ impl Gallery {
             select,
             table,
             drag,
+            compact_field,
+            select_regular,
+            select_compact,
+            slider,
+            segment: 0,
+            radio: 0,
+            radio_focus: [cx.focus_handle(), cx.focus_handle()],
             checked: true,
             view: 0,
             page: 0,
@@ -356,29 +385,24 @@ impl Gallery {
     fn buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let export_open = self.export_open;
         let mut kinds = div().flex().flex_wrap().gap_x_4().gap_y_2();
-        let samples: [(ButtonKind, &str); 23] = [
-            (ButtonKind::FormPrimary, "Add Phase"),
-            (ButtonKind::HelpPrimary, "Close"),
-            (ButtonKind::SharePrimary, "Copy"),
-            (ButtonKind::AddPlacementOk, "Add"),
+        let samples: [(ButtonKind, &str); 18] = [
+            (ButtonKind::Primary(ButtonSize::Regular), "Primary"),
+            (ButtonKind::Primary(ButtonSize::Compact), "Primary"),
+            (ButtonKind::Secondary(ButtonSize::Regular), "Secondary"),
+            (ButtonKind::Secondary(ButtonSize::Compact), "Secondary"),
+            (ButtonKind::Danger(ButtonSize::Regular), "Danger"),
+            (ButtonKind::Danger(ButtonSize::Compact), "Danger"),
+            (ButtonKind::Link(ButtonSize::Regular), "Cancel"),
+            (ButtonKind::Link(ButtonSize::Compact), "Reset"),
+            (ButtonKind::HeaderLink, "Import"),
+            (ButtonKind::DashedAdd, "+ Add placement"),
+            (ButtonKind::IconButton(ButtonSize::Regular), "+"),
+            (ButtonKind::IconButton(ButtonSize::Compact), "\u{2191}"),
+            (ButtonKind::DeleteGlyph, "\u{00d7}"),
             (ButtonKind::WizardCreate, "Create"),
-            (ButtonKind::DangerConfirm, "Clear timeline"),
-            (ButtonKind::ImageExportCancel, "Close"),
-            (ButtonKind::LinkButton, "Cancel"),
-            (ButtonKind::RosterHeaderLink, "+ Add"),
-            (ButtonKind::BossHeaderLink, "Import"),
-            (ButtonKind::AddPlacementToggle, "+ Add placement"),
-            (ButtonKind::NewAbilityToggle, "+ New ability"),
-            (ButtonKind::AddPhaseToggle, "+ Add Phase"),
-            (ButtonKind::ZoomButton, "+"),
             (ButtonKind::ZoomReadout, "100%"),
             (ButtonKind::ClearTimelineButton, "Clear"),
-            (ButtonKind::MitLaneRowBtn, "\u{2191}"),
             (ButtonKind::CloseGlyph, "\u{00d7}"),
-            (ButtonKind::CloseGlyphSmall, "\u{00d7}"),
-            (ButtonKind::CloseGlyphTiny, "\u{00d7}"),
-            (ButtonKind::RemoveGlyph, "\u{00d7}"),
-            (ButtonKind::PhaseRowDelete, "\u{00d7}"),
             (ButtonKind::SlotVisibility, "Hide"),
         ];
         for (i, (kind, label)) in samples.into_iter().enumerate() {
@@ -485,7 +509,7 @@ impl Gallery {
 
     // ─── Page 1: fields and choices ──────────────────────────────────────────
 
-    fn fields(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn fields(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .gap_5()
             .child(
@@ -548,6 +572,7 @@ impl Gallery {
                         )),
                 ),
             )
+            .child(self.primitives(window, cx))
             .child(
                 Self::section(
                     "Segmented toggles",
@@ -618,6 +643,107 @@ impl Gallery {
                         .children((1..=30).map(|i| format!("Scrollable row {i}"))),
                 ),
             )
+    }
+
+    /// The shared controls: segmented control, radios, slider, selects, compact field,
+    /// field label and popover header.
+    fn primitives(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let segment = |id: &'static str, size: ButtonSize, cx: &mut Context<Self>| {
+            Segmented::new(id, ["Top", "Interleaved", "Bottom"], self.segment)
+                .size(size)
+                .tooltip("Where the row goes")
+                .on_select({
+                    let weak = cx.weak_entity();
+                    move |i, _, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.segment = i;
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                })
+        };
+        let radio = |i: usize, label: &'static str, cx: &mut Context<Self>| {
+            Radio::new(("gallery-radio", i))
+                .focus_handle(self.radio_focus[i].clone())
+                .selected(self.radio == i)
+                .label(label, rgb_hex(theme::TEXT_LABEL), 0.85, 0.4)
+                .on_select({
+                    let weak = cx.weak_entity();
+                    move |_, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.radio = i;
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                })
+        };
+        Self::section(
+            "Shared controls",
+            "Segmented, Radio, Slider, SelectLook, FieldLook::Compact, field_label, popover_header",
+        )
+        .child(
+            h_flex()
+                .gap_4()
+                .items_center()
+                .flex_wrap()
+                .child(segment("seg-compact", ButtonSize::Compact, cx))
+                .child(segment("seg-regular", ButtonSize::Regular, cx))
+                .child(radio(0, "Off", cx))
+                .child(radio(1, "On", cx))
+                .child(Radio::new("gallery-radio-disabled").disabled(true).label(
+                    "Disabled",
+                    rgb_hex(theme::TEXT_LABEL),
+                    0.85,
+                    0.4,
+                ))
+                .child(self.slider.clone())
+                .child(
+                    AppButton::new(
+                        "gallery-slider-reset",
+                        ButtonLook::Kind(ButtonKind::Link(ButtonSize::Compact)),
+                    )
+                    .label("Reset")
+                    .on_click({
+                        let slider = self.slider.clone();
+                        move |_, _, cx| slider.update(cx, |s, cx| s.set_value(30.0, cx))
+                    }),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_4()
+                .items_end()
+                .flex_wrap()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .w(px(160.))
+                        .child(field_label("Regular select"))
+                        .child(self.select_regular.clone()),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .w(px(160.))
+                        .child(field_label("Compact select"))
+                        .child(self.select_compact.clone()),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .w(px(160.))
+                        .child(field_label("Compact field"))
+                        .child(self.compact_field.clone()),
+                )
+                .child(div().w(px(240.)).child(popover_header(
+                    window,
+                    "gallery-popover-header",
+                    "Pick ability",
+                    |_, _| {},
+                ))),
+        )
     }
 
     fn toggles(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -848,23 +974,20 @@ impl Gallery {
                     div().child(self.phase_start.clone()),
                 ))
                 .child(modal_field("Name", div().child(self.phase_name.clone())))
-                .child(form_actions(
-                    0.75,
-                    [
-                        cancel("add-cancel", close.clone()),
-                        AppButton::new("add-ok", ButtonLook::Kind(ButtonKind::FormPrimary))
-                            .label("Add Phase")
-                            .on_click({
-                                let close = close.clone();
-                                move |_, window, cx| close(window, cx)
-                            })
-                            .into_any_element(),
-                        AppButton::new("add-dis", ButtonLook::Kind(ButtonKind::FormPrimary))
-                            .label("Disabled")
-                            .disabled(true)
-                            .into_any_element(),
-                    ],
-                ))
+                .child(form_actions([
+                    cancel("add-cancel", close.clone()),
+                    AppButton::new("add-ok", ButtonLook::Kind(ButtonKind::FormPrimary))
+                        .label("Add Phase")
+                        .on_click({
+                            let close = close.clone();
+                            move |_, window, cx| close(window, cx)
+                        })
+                        .into_any_element(),
+                    AppButton::new("add-dis", ButtonLook::Kind(ButtonKind::FormPrimary))
+                        .label("Disabled")
+                        .disabled(true)
+                        .into_any_element(),
+                ]))
                 .into_any_element(),
             Demo::ClearTimeline => Modal::new("modal-clear", 420.)
                 .gap_rem(0.6)
@@ -893,22 +1016,19 @@ impl Gallery {
                         .italic()
                         .child("The roster and job defaults are kept."),
                 )
-                .child(form_actions(
-                    0.75,
-                    [
-                        cancel("clear-cancel", close.clone()),
-                        AppButton::new("clear-ok", ButtonLook::Kind(ButtonKind::DangerConfirm))
-                            .label("Clear timeline")
-                            .on_click({
-                                let close = close.clone();
-                                move |_, window, cx| close(window, cx)
-                            })
-                            .into_any_element(),
-                    ],
-                ))
+                .child(form_actions([
+                    cancel("clear-cancel", close.clone()),
+                    AppButton::new("clear-ok", ButtonLook::Kind(ButtonKind::DangerConfirm))
+                        .label("Clear timeline")
+                        .on_click({
+                            let close = close.clone();
+                            move |_, window, cx| close(window, cx)
+                        })
+                        .into_any_element(),
+                ]))
                 .into_any_element(),
             Demo::Help => Modal::new("modal-help", 520.)
-                .title_plain("Keyboard shortcuts", 1.1)
+                .title_plain("Keyboard shortcuts")
                 .on_close(handler())
                 .child(
                     div()
@@ -946,18 +1066,16 @@ impl Gallery {
                             }),
                         ),
                 )
-                .child(form_actions(
-                    0.5,
-                    [
-                        AppButton::new("help-close", ButtonLook::Kind(ButtonKind::HelpPrimary))
-                            .label("Close")
-                            .on_click({
-                                let close = close.clone();
-                                move |_, window, cx| close(window, cx)
-                            })
-                            .into_any_element(),
-                    ],
-                ))
+                .child(form_actions([AppButton::new(
+                    "help-close",
+                    ButtonLook::Kind(ButtonKind::HelpPrimary),
+                )
+                .label("Close")
+                .on_click({
+                    let close = close.clone();
+                    move |_, window, cx| close(window, cx)
+                })
+                .into_any_element()]))
                 .into_any_element(),
             Demo::Share => Modal::new("modal-share", 900.)
                 .max_height_fraction(0.5)
@@ -975,14 +1093,12 @@ impl Gallery {
                         .child(format!("Scrolling modal body line {i}"))
                         .into_any_element()
                 }))
-                .child(form_actions(
-                    0.5,
-                    [
-                        AppButton::new("share-copy", ButtonLook::Kind(ButtonKind::SharePrimary))
-                            .label("Copy")
-                            .into_any_element(),
-                    ],
-                ))
+                .child(form_actions([AppButton::new(
+                    "share-copy",
+                    ButtonLook::Kind(ButtonKind::SharePrimary),
+                )
+                .label("Copy")
+                .into_any_element()]))
                 .into_any_element(),
         }
     }
@@ -990,7 +1106,7 @@ impl Gallery {
     fn page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
             0 => self.buttons(cx).into_any_element(),
-            1 => self.fields(cx).into_any_element(),
+            1 => self.fields(window, cx).into_any_element(),
             _ => self.chrome(window, cx).into_any_element(),
         }
     }

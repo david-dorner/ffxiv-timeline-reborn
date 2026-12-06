@@ -5,7 +5,9 @@ use gpui::{
     StyledImage, Svg,
 };
 
-use ffxiv_timeline_core::data::mit_library::mit_library;
+use ffxiv_timeline_core::{data::mit_library::mit_library, domain::types::DamageType};
+use gpui::{ElementId, SharedString};
+use gpui_component::tooltip::Tooltip;
 
 use super::theme;
 use crate::assets;
@@ -78,6 +80,46 @@ pub fn icon_inherit(name: IconName, size: Pixels) -> Svg {
     svg().path(name.path()).size(size).flex_none()
 }
 
+/// How far below the geometric centre a job icon's solid part should be drawn, as a
+/// fraction of the icon size. The art is not centred in its canvas (the solid glyph sits
+/// 1-2px high in a 28px image, the soft glow below it does not count), so a plain centred
+/// image looks too high inside a chip. Measured once per job from the image's opaque
+/// pixels (alpha >= 128): the vertical middle of their bounding box.
+fn job_content_shift(path: &str) -> f32 {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, f32>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    CACHE.with(|cache| {
+        *cache
+            .borrow_mut()
+            .entry(path.to_string())
+            .or_insert_with(|| measure_content_shift(path))
+    })
+}
+
+fn measure_content_shift(path: &str) -> f32 {
+    let Some(bytes) = assets::bytes(path) else {
+        return 0.0;
+    };
+    let Ok(decoded) = image::load_from_memory(&bytes) else {
+        return 0.0;
+    };
+    let rgba = decoded.to_rgba8();
+    let height = rgba.height() as f32;
+    let (mut top, mut bottom) = (u32::MAX, 0);
+    for (_, y, pixel) in rgba.enumerate_pixels() {
+        if pixel[3] >= 128 {
+            top = top.min(y);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    if top == u32::MAX || height <= 0.0 {
+        return 0.0;
+    }
+    (height / 2.0 - (top + bottom) as f32 / 2.0) / height
+}
+
 /// Job icon (24px in most places). `job_code` is the lowercase or uppercase
 /// job code (`"war"`, `"WHM"`). Fallbacks:
 /// - `"unset"`: striped placeholder with a dashed border,
@@ -96,9 +138,12 @@ pub fn job_icon(job_code: &str, size: Pixels) -> impl IntoElement {
     }
     let path = format!("jobs/{}.png", job_code.to_ascii_lowercase());
     if assets::exists(&path) {
+        let shift = job_content_shift(&path);
         img(path)
             .size(size)
             .flex_none()
+            .relative()
+            .top(size * shift)
             .rounded(px(4.))
             .object_fit(ObjectFit::Contain)
             .into_any_element()
@@ -116,6 +161,40 @@ pub fn job_icon(job_code: &str, size: Pixels) -> impl IntoElement {
             .child(job_code.to_string())
             .into_any_element()
     }
+}
+
+/// The tooltip word of a damage type: the in-game wording ("Unique" for unaspected).
+pub fn damage_type_title(ty: DamageType) -> &'static str {
+    match ty {
+        DamageType::Physical => "Physical",
+        DamageType::Magical => "Magical",
+        DamageType::Unaspected => "Unique",
+    }
+}
+
+/// The damage type icon (the in-game damage type icon) with
+/// its word as the tooltip. `id` must be unique among siblings.
+pub fn damage_type_icon(
+    id: impl Into<ElementId>,
+    ty: DamageType,
+    size: Pixels,
+) -> gpui::Stateful<gpui::Div> {
+    let file = match ty {
+        DamageType::Physical => "app/damage_physical.png",
+        DamageType::Magical => "app/damage_magical.png",
+        DamageType::Unaspected => "app/damage_unique.png",
+    };
+    let title = SharedString::from(damage_type_title(ty));
+    div()
+        .id(id)
+        .flex_none()
+        .child(
+            img(file)
+                .size(size)
+                .flex_none()
+                .object_fit(ObjectFit::Contain),
+        )
+        .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
 }
 
 /// Normalises a mitigation name or id to its icon key: lowercase, whitespace
@@ -171,6 +250,22 @@ mod tests {
         assert_eq!(mit_key("rampart"), "rampart");
         assert_eq!(mit_key("Tank LB1"), "limit_break_1");
         assert_eq!(mit_key("Nature's Minne"), "natures_minne");
+    }
+
+    #[test]
+    fn job_icons_shift_down_by_a_small_fraction() {
+        for job in ["war", "pld", "whm", "sch", "blm", "unknown"] {
+            let shift = job_content_shift(&format!("jobs/{job}.png"));
+            assert!((0.0..0.12).contains(&shift), "{job}: {shift}");
+        }
+    }
+
+    #[test]
+    fn damage_type_icons_are_embedded() {
+        for f in ["physical", "magical", "unique"] {
+            assert!(assets::exists(&format!("app/damage_{f}.png")), "{f}");
+        }
+        assert_eq!(damage_type_title(DamageType::Unaspected), "Unique");
     }
 
     #[test]

@@ -229,14 +229,17 @@ pub fn resolve_casts(
         casts.push(cast);
     }
 
-    // Slot by slot, each slot's casts in time order; the stable sort keeps file
-    // order for casts at the same time.
+    // Slot by slot, each slot's casts in time order. At the same time a cast that
+    // primes comes first, so it still reaches a cast of the same second; the stable
+    // sort keeps file order otherwise.
     let mut order: Vec<usize> = (0..casts.len()).collect();
     order.sort_by(|&a, &b| {
-        let (a, b) = (casts[a].inst, casts[b].inst);
-        a.player_slot_id
-            .cmp(&b.player_slot_id)
-            .then(a.effect_time.total_cmp(&b.effect_time))
+        let (ca, cb) = (&casts[a], &casts[b]);
+        ca.inst
+            .player_slot_id
+            .cmp(&cb.inst.player_slot_id)
+            .then(ca.inst.effect_time.total_cmp(&cb.inst.effect_time))
+            .then(ca.ty.primes.is_empty().cmp(&cb.ty.primes.is_empty()))
     });
     let index_by_id: HashMap<&str, usize> = casts
         .iter()

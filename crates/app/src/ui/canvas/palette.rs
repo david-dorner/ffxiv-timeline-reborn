@@ -24,6 +24,9 @@ pub mod z {
     pub const LABEL: usize = 2;
     /// Job gutters and ruler rows; later siblings win ties.
     pub const GUTTER_RULER: usize = 3;
+    /// The boss lane (content, then its label): pinned under the ruler once scrolled, above
+    /// the player lanes, their labels and gutters. It never paints over the ruler.
+    pub const BOSS_LANE: usize = 4;
     /// The boss placement picker.
     pub const BOSS_PICKER: usize = 60;
 }
@@ -239,8 +242,6 @@ pub mod picker {
     /// Picker fill and border (shadow: 0 4px 16px `rgba(0,0,0,.55)`).
     pub const BG: Token = tok(0x1a1a1a, 0xffffff);
     pub const BORDER: Token = tok(0x555555, 0xaab0ba);
-    /// Header text.
-    pub const HEADER_TEXT: Token = tok(0xcccccc, 0x353b43);
     /// Empty-state and meta text.
     pub const MUTED_TEXT: Token = tok(0x888888, 0x5d6672);
     /// Item fill, border, text; hover fill and border.
@@ -360,9 +361,6 @@ pub mod bar {
     pub const BARRIER_RIM: Token = tok(0xf0a040, 0x7a4300);
     pub const BADGE_UNSET_BG: Token = tok_a(0x281900b3, 0xfff3d6f2);
     pub const BADGE_UNSET_TEXT: Token = tok(0xffcc66, 0x7a4300);
-    /// Child remove button fill and hover fill.
-    pub const CHILD_X_BG: Token = tok(0xee4444, 0xd32f2f);
-    pub const CHILD_X_HOVER: Token = tok(0xff5a5a, 0xe04848);
 }
 
 /// Damage chip colours.

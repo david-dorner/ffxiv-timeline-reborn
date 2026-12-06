@@ -21,7 +21,7 @@ use super::{
     buttons::{ButtonKind, KindStyle, Skin},
     focus::focus_ring,
     icons::IconName,
-    text::{letter_spaced_upper, nudge, text_shadow},
+    text::{letter_spaced_upper, text_shadow},
     theme,
 };
 
@@ -280,9 +280,15 @@ pub struct AppButton {
     tooltip_live: Option<LiveTooltip>,
     on_click: Option<ClickHandler>,
     child: Option<AnyElement>,
-    size_rem: Option<f32>,
     width: Option<f32>,
     focus_handle: Option<FocusHandle>,
+}
+
+/// The unbordered row delete `×` ([`ButtonKind::DeleteGlyph`]). The glyph sits low in its line
+/// box, so it is raised to the middle of the button.
+pub fn delete_glyph(id: impl Into<ElementId>) -> AppButton {
+    AppButton::new(id, ButtonLook::Kind(ButtonKind::DeleteGlyph))
+        .child(div().relative().top(px(-2.)).child("\u{00d7}"))
 }
 
 impl AppButton {
@@ -299,7 +305,6 @@ impl AppButton {
             tooltip_live: None,
             on_click: None,
             child: None,
-            size_rem: None,
             width: None,
             focus_handle: None,
         }
@@ -342,12 +347,6 @@ impl AppButton {
 
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(f));
-        self
-    }
-
-    /// Font size in rem, for kinds whose size is inherited (the link button).
-    pub fn size_rem(mut self, rem: f32) -> Self {
-        self.size_rem = Some(rem);
         self
     }
 
@@ -493,7 +492,7 @@ impl RenderOnce for AppButton {
         }
 
         let geo = Geometry::of(look, kind.as_ref());
-        let font = self.size_rem.unwrap_or(geo.font);
+        let font = geo.font;
 
         let fill: Fill = if now.top == now.bottom {
             now.top.into()
@@ -514,7 +513,7 @@ impl RenderOnce for AppButton {
         let expanded = self.expanded;
         let trailing = self.trailing_icon;
         // Toolbar icons are 15px; the Export chevron is 13px.
-        let icon_size = px(15.);
+        let icon_size = px(kind.as_ref().and_then(|c| c.icon_px).unwrap_or(15.));
         let chevron_size = px(13.);
 
         let disabled_opacity = match &kind {
@@ -688,23 +687,15 @@ impl RenderOnce for AppButton {
                 )
             })
             .when_some(self.label, |d, l| match tracking {
-                Some(em) => d.child(nudge(
-                    letter_spaced_upper(
-                        window,
-                        l.as_ref(),
-                        em,
-                        font,
-                        gpui::FontWeight(geo.weight as f32),
-                    ),
-                    geo.line_height,
+                Some(em) => d.child(letter_spaced_upper(
+                    window,
+                    l.as_ref(),
+                    em,
                     font,
+                    gpui::FontWeight(geo.weight as f32),
                 )),
-                None if export => d.child(nudge(
-                    text_shadow(l, 0.0, 1.0, 0.0, theme::white_a(0.25)),
-                    geo.line_height,
-                    font,
-                )),
-                None => d.child(nudge(l, geo.line_height, font)),
+                None if export => d.child(text_shadow(l, 0.0, 1.0, 0.0, theme::white_a(0.25))),
+                None => d.child(l),
             })
             .when_some(trailing, |d, i| {
                 d.child(

@@ -5,7 +5,12 @@
 //! zoom), so it is built once per document and shared by every frame until the `Arc` changes.
 //! Scrolling, hovering and dragging therefore never recompute it.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui::{App, Global};
 
@@ -19,6 +24,7 @@ use ffxiv_timeline_core::{
     logic::{
         damage_chip::{player_damage_marks, DamageMark},
         gauge_sub_lane::{gauge_lane_content, GaugeLaneContent, GaugeLaneDef},
+        mit_display::non_group_mit_ids,
         mit_sub_lane::{card_lane, CardLane},
     },
 };
@@ -124,6 +130,8 @@ pub struct LaneModel {
     lanes: RefCell<HashMap<(String, String), Rc<Lane>>>,
     /// Gauge sub-lane cells by (roster index, layout id of the lane).
     gauges: RefCell<HashMap<(usize, String), Rc<GaugeLaneContent>>>,
+    /// The casts the Group mitigation filter hides, found on first use.
+    non_group: std::cell::OnceCell<Rc<HashSet<String>>>,
 }
 
 impl LaneModel {
@@ -140,9 +148,22 @@ impl LaneModel {
             marks: RefCell::new(HashMap::new()),
             lanes: RefCell::new(HashMap::new()),
             gauges: RefCell::new(HashMap::new()),
+            non_group: std::cell::OnceCell::new(),
             timeline,
             evaluation,
         }
+    }
+
+    /// Ids of the casts that only land on their caster, once per document.
+    pub fn non_group_mit_ids(&self) -> Rc<HashSet<String>> {
+        self.non_group
+            .get_or_init(|| {
+                Rc::new(non_group_mit_ids(
+                    &self.timeline.roster,
+                    &self.timeline.mitigation_instances,
+                ))
+            })
+            .clone()
     }
 
     /// The model of the current document, built on the first call after the document changed.

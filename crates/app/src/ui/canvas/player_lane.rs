@@ -18,9 +18,11 @@ use gpui::{
 use ffxiv_timeline_core::{
     domain::types::{JobOrUnset, MitigationType, PlayerSlot},
     logic::{
+        boss_lane::without_tank_buster_marks,
         canvas::{collapse_title, visible_slots},
         damage_chip::{slot_group_label, slot_label, DamageMark},
         gauge_sub_lane::GaugeLaneDef,
+        mit_display::is_group_mitigation,
         mit_lane_order::{ordered_slot_gauges, ordered_slot_mits},
     },
 };
@@ -86,16 +88,31 @@ fn slot_view(slot: &PlayerSlot, index: usize, cx: &mut App) -> Option<SlotView> 
     let frame = CanvasFrame::get(cx);
     // Damage marks and sub-lanes are derived once per document.
     let model = LaneModel::current(cx)?;
-    let marks = model.marks(index);
+    let mut marks = model.marks(index);
     // The slot's mits in the Mit lane layout order, and its visible gauges.
-    let (mits, gauges, collapsed) = {
+    let (mut mits, mut gauges, collapsed, group_only, hide_busters) = {
         let app = AppState::get(cx).read(cx);
+        let view = app.view();
         (
             ordered_slot_mits(slot.job, app.mit_lane_layout()),
             ordered_slot_gauges(slot.job, app.mit_lane_layout()),
-            app.view().lanes.is_collapsed(&slot.id),
+            view.lanes.is_collapsed(&slot.id),
+            view.group_mitigation_only,
+            view.hide_tank_busters,
         )
     };
+    if group_only {
+        mits.retain(|ty| is_group_mitigation(ty));
+        gauges.clear();
+    }
+    if hide_busters {
+        let tl = model.timeline();
+        marks = Rc::new(without_tank_buster_marks(
+            &marks,
+            &tl.boss_ability_instances,
+            &tl.boss_ability_types,
+        ));
+    }
     Some(SlotView {
         index,
         frame,

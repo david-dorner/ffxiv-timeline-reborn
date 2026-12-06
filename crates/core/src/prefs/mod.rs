@@ -5,9 +5,9 @@
 //! `parse_*` / `serialize_*` pair. File I/O is in [`crate::persistence::storage`].
 
 pub mod ability_colors;
+pub mod app_settings;
 pub mod appearance;
 pub mod declined_update;
-pub mod image_export_options;
 pub mod job_hp_defaults;
 pub mod mit_lane_layout;
 pub mod share_options;

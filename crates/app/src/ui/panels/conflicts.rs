@@ -20,26 +20,30 @@ use gpui_component::tooltip::Tooltip;
 use ffxiv_timeline_core::{
     data::mit_library::get_mit_by_id,
     domain::{
+        boss_ability_name::display_name,
         conflicts::Conflict,
-        phases::phase_ordinal_for,
+        hit_series::hits_of,
+        phases::phase_label_for,
         tank_buster::picker_excluded_slot_ids,
         targeting::{targeting_for_boss, targeting_for_mit},
-        types::{MitAffects, Phase, PlayerSlot},
+        types::{effective_type, MitAffects, Phase, PlayerSlot},
     },
     logic::{
         conflict_sections::{section_of, ConflictSection},
         target_picker::slot_label,
         timeline_constants::seconds_to_timecode,
     },
-    state::timeline_store::{BossInstancePatch, MitInstancePatch},
+    state::timeline_store::{BossInstancePatch, MitInstancePatch, SeriesHitPatch},
 };
 
 use crate::{
     app::state::AppState,
     ui::{
+        buttons::{ButtonKind, ButtonSize},
+        controls::{delete_glyph, AppButton, ButtonLook},
         icons::{icon, IconName},
         panels::{
-            mit_inspector::{caption, SquareButton, SquareSkin},
+            mit_inspector::caption,
             target_picker::{track_bounds, PressBounds, TargetPicker, TargetPickerProps},
         },
         scrollbar::classic_scrollbars,
@@ -48,9 +52,9 @@ use crate::{
     },
 };
 
-/// The `P{ordinal}: ` prefix of an instance title, empty outside any phase.
+/// The `P2: ` / `I1: ` prefix of an instance title, empty outside any phase.
 fn prefix_for_instance(effect_time: f64, phases: &[Phase]) -> String {
-    phase_ordinal_for(effect_time, phases).map_or(String::new(), |o| format!("P{o}: "))
+    phase_label_for(effect_time, phases).map_or(String::new(), |l| format!("{}: ", l.prefix()))
 }
 
 /// Everything one "Needs target" row shows.
@@ -152,47 +156,26 @@ fn slot_num(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-/// Rest and hover skins of a row action button; `danger` tints the hover red.
-fn action_skins(danger: bool) -> (SquareSkin, SquareSkin) {
-    let rest = SquareSkin {
-        bg: rgb_hex(theme::BG_BUTTON),
-        border: rgb_hex(theme::BORDER_FIELD),
-        fg: rgb_hex(theme::TEXT_LABEL),
-    };
-    let hover = if danger {
-        SquareSkin {
-            bg: rgb_hex(theme::DANGER_BG),
-            border: rgb_hex(theme::DANGER_BORDER),
-            fg: rgb_hex(theme::DANGER_TEXT),
-        }
-    } else {
-        SquareSkin {
-            bg: rgb_hex(theme::BG_BUTTON_HOVER),
-            border: rgb_hex(theme::BORDER_EMPHASIS),
-            fg: rgb_hex(theme::TEXT_STRONG),
-        }
-    };
-    (rest, hover)
-}
-
+/// A row action button: `→` is an icon button, `danger` (the `×`) the delete glyph.
 fn action_button(
     id: impl Into<ElementId>,
     glyph: &'static str,
     title: &'static str,
     danger: bool,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> SquareButton {
-    let (rest, hover) = action_skins(danger);
-    SquareButton::new(
-        id,
-        22.0,
-        glyph,
-        0.85,
-        rest,
-        hover,
-        title,
-        move |_, window, cx| on_click(window, cx),
-    )
+) -> AppButton {
+    let button = if danger {
+        delete_glyph(id)
+    } else {
+        AppButton::new(
+            id,
+            ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Compact)),
+        )
+        .label(glyph)
+    };
+    button
+        .tooltip(title)
+        .on_click(move |_, window, cx| on_click(window, cx))
 }
 
 /// Title and detail text of a conflict row. Layout lengths snap to whole pixels, so the
@@ -233,7 +216,7 @@ fn plain_row(
     index: usize,
     title: String,
     message: String,
-    action: SquareButton,
+    action: AppButton,
 ) -> impl IntoElement {
     div()
         .flex()
@@ -371,9 +354,13 @@ impl ConflictsPanel {
 impl Render for ConflictsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _perf = crate::ui::perf::scope("ConflictsPanel");
-        let (timeline, evaluation) = {
+        let (timeline, evaluation, alias_display) = {
             let app = self.state.read(cx);
-            (app.timeline(), app.evaluation())
+            (
+                app.timeline(),
+                app.evaluation(),
+                app.app_settings().alias_display,
+            )
         };
         let Some(timeline) = timeline else {
             return div().into_any_element();
@@ -408,7 +395,31 @@ impl Render for ConflictsPanel {
                     else {
                         continue;
                     };
-                    let targeting = targeting_for_boss(inst, ty);
+                    let effective = effective_type(inst, ty);
+                    // The picker edits the first hit that still lacks a target: a hit with
+                    // targets of its own is patched itself, one that inherits patches the
+                    // placement.
+                    let hits = hits_of(inst);
+                    let hit_index = hits
+                        .iter()
+                        .position(|h| !targeting_for_boss(h, &effective_type(h, ty)).is_complete)
+                        .unwrap_or(0);
+                    let hit_effective = effective_type(&hits[hit_index], ty);
+                    let own_hit_id = inst
+                        .series
+                        .as_ref()
+                        .and_then(|s| s.hits.get(hit_index))
+                        .filter(|h| h.target_slot_ids.is_some())
+                        .map(|h| {
+                            if hit_index == 0 {
+                                inst.id.clone()
+                            } else {
+                                h.id.clone()
+                            }
+                        });
+                    let targeting = targeting_for_boss(&hits[hit_index], &hit_effective);
+                    let hit_ty = hit_effective.into_owned();
+                    let ty = &*effective;
                     let state = self.state.clone();
                     let on_change_state = self.state.clone();
                     let id = boss_instance_id.clone();
@@ -427,7 +438,7 @@ impl Render for ConflictsPanel {
                         title: format!(
                             "{}{}",
                             prefix_for_instance(inst.effect_time, phases),
-                            ty.name
+                            display_name(&ty.name, ty.alias.as_deref(), alias_display)
                         ),
                         detail: format!(
                             "{} at {} — pick a target",
@@ -443,17 +454,24 @@ impl Render for ConflictsPanel {
                             selected_ids: targeting.selection.clone(),
                             max_selections: targeting.max_count,
                             min_selections: Some(targeting.min_count),
-                            excluded_slot_ids: picker_excluded_slot_ids(ty, roster),
+                            excluded_slot_ids: picker_excluded_slot_ids(&hit_ty, roster),
                             on_change: std::rc::Rc::new(move |ids, _, cx| {
                                 on_change_state.update(cx, |s, cx| {
-                                    s.edit(cx, |store, _| {
-                                        store.update_boss_ability_instance(
+                                    s.edit(cx, |store, _| match &own_hit_id {
+                                        Some(hit_id) => store.update_series_hit(
+                                            hit_id,
+                                            SeriesHitPatch {
+                                                target_slot_ids: Some(Some(ids)),
+                                                ..Default::default()
+                                            },
+                                        ),
+                                        None => store.update_boss_ability_instance(
                                             &change_id,
                                             BossInstancePatch {
                                                 target_slot_ids: Some(ids),
                                                 ..Default::default()
                                             },
-                                        )
+                                        ),
                                     });
                                 });
                             }),

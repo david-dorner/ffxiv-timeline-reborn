@@ -31,7 +31,7 @@ use gpui::{
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
         focus::focus_ring,
         icons::{icon, IconName},
@@ -223,7 +223,7 @@ impl MitLaneLayoutModal {
         let faded = |d: gpui::Div| d.when(hidden, |d| d.opacity(0.4));
         let eye = AppButton::new(
             ("mit-lane-eye", index),
-            ButtonLook::Kind(ButtonKind::MitLaneRowBtn),
+            ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Regular)),
         )
         .tooltip_live({
             let modal = cx.weak_entity();
@@ -238,14 +238,14 @@ impl MitLaneLayoutModal {
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_hidden(index, cx)));
         let up = AppButton::new(
             ("mit-lane-up", index),
-            ButtonLook::Kind(ButtonKind::MitLaneRowBtn),
+            ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Regular)),
         )
         .label("\u{2191}")
         .disabled(index == first_mit)
         .on_click(cx.listener(move |this, _, _, cx| this.move_row(index, -1, cx)));
         let down = AppButton::new(
             ("mit-lane-down", index),
-            ButtonLook::Kind(ButtonKind::MitLaneRowBtn),
+            ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Regular)),
         )
         .label("\u{2193}")
         .disabled(last)
@@ -608,15 +608,17 @@ impl Render for MitLaneLayoutModal {
             }
         }
         let job_is_default = is_job_default(self.selected, &rows);
-        let reset = AppButton::new("mit-lane-reset", ButtonLook::Kind(ButtonKind::LinkButton))
-            .label("Reset")
-            .size_rem(1.0)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !job_is_default {
-                    this.reset_selected_job(cx);
-                }
-            }))
-            .into_any_element();
+        let reset = AppButton::new(
+            "mit-lane-reset",
+            ButtonLook::Kind(ButtonKind::Link(ButtonSize::Compact)),
+        )
+        .label("Reset")
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !job_is_default {
+                this.reset_selected_job(cx);
+            }
+        }))
+        .into_any_element();
         let pane = scroll_pane(
             "mit-lane-rows-pane",
             &self.rows_scroll,
@@ -663,17 +665,15 @@ impl Render for MitLaneLayoutModal {
             ))
             .child(body(nav, pane))
             .child(form_actions(
-                0.75,
                 [
                     div()
                         .mr_auto()
                         .child(
                             AppButton::new(
                                 "mit-lane-reset-all",
-                                ButtonLook::Kind(ButtonKind::LinkButton),
+                                ButtonLook::Kind(ButtonKind::Link(ButtonSize::Regular)),
                             )
                             .label("Reset all jobs")
-                            .size_rem(1.0)
                             .tooltip("Restore every job to the default order, all rows visible")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !all_default {
@@ -682,12 +682,11 @@ impl Render for MitLaneLayoutModal {
                             })),
                         )
                         .into_any_element(),
-                    AppButton::new("mit-lane-cancel", ButtonLook::Kind(ButtonKind::LinkButton))
+                    AppButton::new("mit-lane-cancel", ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)))
                         .label("Cancel")
-                        .size_rem(1.0)
                         .on_click(move |_, _, cx| close(cx))
                         .into_any_element(),
-                    AppButton::new("mit-lane-save", ButtonLook::Kind(ButtonKind::FormPrimary))
+                    AppButton::new("mit-lane-save", ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)))
                         .label("Save")
                         .disabled(!dirty)
                         .on_click(cx.listener(|this, _, _, cx| this.save(cx)))

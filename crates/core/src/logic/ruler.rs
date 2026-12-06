@@ -172,6 +172,7 @@ mod tests {
             id: id.into(),
             start_time: start,
             name: id.into(),
+            kind: Default::default(),
         }
     }
 

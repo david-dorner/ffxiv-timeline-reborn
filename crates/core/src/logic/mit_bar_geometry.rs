@@ -156,9 +156,9 @@ pub fn compute_bar_geometry(args: &ComputeBarGeometryArgs<'_>) -> BarGeometry {
     }
 }
 
-/// Icon position inside the parent bar, centred on the child's effect time.
+/// Icon position inside the parent bar: the left edge of the child's effect second.
 pub fn child_icon_left_px(child_effect_time: f64, parent_effect_time: f64, px_per_sec: f64) -> f64 {
-    (child_effect_time - parent_effect_time) * px_per_sec + px_per_sec / 2.0
+    (child_effect_time - parent_effect_time) * px_per_sec
 }
 
 // ── Effect rows ────────────────────────────────────────────────────────────
@@ -973,8 +973,8 @@ mod tests {
 
     #[test]
     fn a_child_icon_sits_on_its_cast_second() {
-        assert_eq!(child_icon_left_px(5.0, 0.0, PX), 55.0); // (5 - 0) x 10 + px_per_sec / 2
-        assert_eq!(child_icon_left_px(85.0, 80.0, PX), 55.0);
+        assert_eq!(child_icon_left_px(5.0, 0.0, PX), 50.0); // (5 - 0) x 10
+        assert_eq!(child_icon_left_px(85.0, 80.0, PX), 50.0);
     }
 
     // ─── Effect rows ────────────────────────────────────────────────────────
@@ -1302,6 +1302,23 @@ mod tests {
             .unwrap();
         // Directly right of the icon, not under it.
         assert_eq!(cap.left_px, 17.0);
+    }
+
+    #[test]
+    fn a_hand_over_mark_starts_at_the_edge_of_a_flush_left_icon() {
+        // A 26 px bar holds a 24 px icon at its left edge: the mark sits right of it.
+        let mut received = span(EffectKind::Barrier, "Galvanize", 0.0, 10.0);
+        received.continued_from = Some("adloquium".to_string());
+        let geo = compute_effect_rows(&EffectRowsArgs {
+            icon_right_px: 24.0,
+            ..rows_args(&[received], 26.0)
+        });
+        let cap = geo
+            .marks
+            .iter()
+            .find(|m| m.kind == MarkKind::HandOverFrom)
+            .unwrap();
+        assert_eq!(cap.left_px, 24.0);
     }
 
     #[test]

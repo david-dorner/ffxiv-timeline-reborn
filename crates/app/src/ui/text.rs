@@ -20,53 +20,6 @@ use gpui::{
 
 use super::theme;
 
-/// Segoe UI vertical metrics in em (hhea ascent / descent, line gap 0).
-const ASCENT_EM: f32 = 2210.0 / 2048.0;
-const DESCENT_EM: f32 = 514.0 / 2048.0;
-
-/// The vertical shift (px, positive = down) that puts a single text line's baseline where
-/// a layout with whole-pixel font metrics would put it.
-///
-/// Such a layout rounds the font ascent and descent to whole pixels and floors the half
-/// leading, so with a fixed line height the glyphs sit slightly high in the line box
-/// (`baseline = top + A + floor((L - A - D) / 2)`). GPUI centres the line with the
-/// unrounded metrics (`baseline = top + (L - a - d) / 2 + a`) and also rounds `L`.
-/// Both line boxes share their centre, so the shift is the difference of the baselines
-/// measured from that centre. `line_height_px == 0.0` means the font's normal line height.
-/// Apply it with [`nudge`]; it is `0` for the normal line height within a fraction of a
-/// pixel.
-pub fn baseline_nudge(font_px: f32, line_height_px: f32) -> f32 {
-    let a = font_px * ASCENT_EM;
-    let d = font_px * DESCENT_EM;
-    let (ar, dr) = (a.round(), d.round());
-    let line = if line_height_px == 0.0 {
-        ar + dr
-    } else {
-        line_height_px
-    };
-    let target = ar + ((line - ar - dr) / 2.0).floor() - line / 2.0;
-    let gpui = (a - d) / 2.0;
-    target - gpui
-}
-
-/// Wraps a single text line in a box shifted by [`baseline_nudge`], so the glyphs land
-/// where whole-pixel font metrics put them. `line_height` is the unitless multiple of the
-/// font size (`0.0` = normal) and `font_rem` the element's font size, the same arguments
-/// as [`theme::line_height`].
-pub fn nudge(child: impl IntoElement, line_height: f32, font_rem: f32) -> Div {
-    let font_px = font_rem * theme::REM;
-    let line_px = if line_height == 0.0 {
-        0.0
-    } else {
-        font_px * line_height
-    };
-    div()
-        .relative()
-        .flex_none()
-        .top(px(baseline_nudge(font_px, line_px) - 0.5))
-        .child(child)
-}
-
 /// Width of `text` shaped in `family` at `weight` and `font_size`.
 pub fn shaped_width(
     window: &Window,
@@ -209,42 +162,4 @@ pub fn text_shadow(text: impl Into<SharedString>, dx: f32, dy: f32, blur: f32, c
     }
     // The real text is in flow and paints on top.
     root.child(div().whitespace_nowrap().child(text))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nudge_table() {
-        for (font, lh) in [
-            (0.78, 1.1),
-            (0.8, 1.2),
-            (0.85, 1.0),
-            (0.9, 1.0),
-            (1.0, 1.0),
-            (0.72, 0.0),
-            (1.0, 0.0),
-        ] {
-            let px_font = font * theme::REM;
-            println!(
-                "{font}rem x{lh}: {:.3}",
-                baseline_nudge(px_font, px_font * lh)
-            );
-        }
-    }
-
-    #[test]
-    fn toolbar_label_sits_one_pixel_higher() {
-        // 12.48px, line height 1.1: the whole-pixel-metrics baseline is about 1px above GPUI's.
-        let n = baseline_nudge(12.48, 12.48 * 1.1);
-        assert!((n + 1.03).abs() < 0.05, "{n}");
-    }
-
-    #[test]
-    fn normal_line_height_is_a_no_op() {
-        for font in [11.52, 12.48, 12.8, 14.4, 16.0] {
-            assert!(baseline_nudge(font, 0.0).abs() < 0.3, "{font}");
-        }
-    }
 }

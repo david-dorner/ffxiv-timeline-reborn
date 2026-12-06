@@ -15,6 +15,7 @@
 
 use super::number_format::{format_fixed, to_locale_string};
 use crate::domain::damage::DamageByTime;
+use crate::domain::hit_series::flat_hits;
 use crate::domain::types::{round_half_up, BossAbilityInstance, JobOrUnset, PlayerSlot};
 use crate::util::format_number;
 
@@ -57,7 +58,7 @@ pub fn player_damage_marks(
     // Effect times of the boss instances that flag this slot no-Full-heal: usually a
     // handful, so each chip checks them instead of every boss instance.
     let flagged_times: Vec<f64> = match slot_id {
-        Some(sid) => boss_instances
+        Some(sid) => flat_hits(boss_instances)
             .iter()
             .filter(|b| b.no_full_heal_slot_ids.iter().any(|x| x == sid))
             .map(|b| b.effect_time)
@@ -311,6 +312,8 @@ mod tests {
                 boss_targetable: true,
                 tank_buster: None,
                 description: None,
+                alias: None,
+                multi_hit: None,
             })
             .expect("type");
         for t in [30.0, 40.0] {
@@ -319,6 +322,7 @@ mod tests {
                     type_id: ty.clone(),
                     effect_time: t,
                     target_slot_ids: vec![],
+                    ..Default::default()
                 })
                 .expect("instance");
         }

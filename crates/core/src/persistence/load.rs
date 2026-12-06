@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::domain::job_hp::JobHpDefaults;
 use crate::prefs::ability_colors::AbilityColorsStore;
-use crate::prefs::image_export_options::ImageExportOptionsStore;
+use crate::prefs::app_settings::AppSettingsStore;
 use crate::prefs::job_hp_defaults::JobHpDefaultsStore;
 use crate::prefs::mit_lane_layout::MitLaneLayoutStore;
 use crate::prefs::share_options::ShareOptionsStore;
@@ -19,12 +19,13 @@ use super::library::{
     UNREADABLE_WORKING_FILE,
 };
 use super::storage::{
-    load_ability_colors, load_image_export_options, load_job_hp_defaults, load_mit_lane_layout,
+    load_ability_colors, load_app_settings, load_job_hp_defaults, load_mit_lane_layout,
     load_share_options, StorageError,
 };
 
 /// Everything loaded at launch. The preference steps run in this order (Job HP
-/// defaults, Ability colors, Mit lane layout, Share options, Image export options)
+/// defaults, Ability colors, Mit lane layout, Share options,
+/// App settings)
 /// and the first failure stops them: stores for steps that already ran are
 /// populated, the rest are left at their defaults, and `error` is set. The library
 /// is loaded either way.
@@ -34,7 +35,7 @@ pub struct LoadResult {
     pub ability_colors: AbilityColorsStore,
     pub mit_lane_layout: MitLaneLayoutStore,
     pub share_options: ShareOptionsStore,
-    pub image_export_options: ImageExportOptionsStore,
+    pub app_settings: AppSettingsStore,
     /// The timeline library (the working file of earlier versions is already in it).
     pub library: Library,
     /// Problems with the library the home screen should tell the user about: an
@@ -54,7 +55,7 @@ pub fn load_app_data(app_data_dir: &Path) -> LoadResult {
         ability_colors: AbilityColorsStore::default(),
         mit_lane_layout: MitLaneLayoutStore::default(),
         share_options: ShareOptionsStore::default(),
-        image_export_options: ImageExportOptionsStore::default(),
+        app_settings: AppSettingsStore::default(),
         library: Library::default(),
         library_notices: Vec::new(),
         error: None,
@@ -79,9 +80,8 @@ fn load_preferences(dir: &Path, r: &mut LoadResult) -> Result<(), StorageError> 
     r.mit_lane_layout.set_all(load_mit_lane_layout(dir)?);
     // App-global Share options (content toggles for the Discord digest).
     r.share_options.set_all(load_share_options(dir)?);
-    // App-global Image Export options (auto-hide-empty toggle for the Image Share).
-    r.image_export_options
-        .set_all(load_image_export_options(dir)?);
+    // App-global settings (lead time, alias display, pinned lane height).
+    r.app_settings.set_all(load_app_settings(dir)?);
     Ok(())
 }
 

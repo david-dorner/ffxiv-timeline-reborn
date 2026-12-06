@@ -39,14 +39,6 @@ impl SidebarScroll {
         *self.handle.borrow_mut() = Some(handle);
     }
 
-    /// Whether the sidebar currently scrolls (a 15px scrollbar track then narrows the panel).
-    pub fn overflows(&self) -> bool {
-        self.handle
-            .borrow()
-            .as_ref()
-            .is_some_and(|h| f32::from(h.max_offset().y).abs() > 0.5)
-    }
-
     /// Scroll the row of the boss instance `id` into view on the next frame it is painted.
     pub fn request(&self, id: &str) {
         *self.pending.borrow_mut() = Some(id.to_string());

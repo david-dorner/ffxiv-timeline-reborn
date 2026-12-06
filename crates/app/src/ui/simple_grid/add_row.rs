@@ -9,13 +9,16 @@
 //! GPUI has no native select, so the type control is a closed box plus a popup list.
 
 use gpui::{
-    div, prelude::*, px, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, KeyDownEvent, Render, Subscription, Window,
+    div, prelude::*, px, ClickEvent, Context, Entity, Focusable, IntoElement, Render, Subscription,
+    Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
 use ffxiv_timeline_core::{
-    domain::tank_buster::{picker_excluded_slot_ids, targeting_counts_for_type},
+    domain::{
+        boss_ability_name::display_name,
+        tank_buster::{picker_excluded_slot_ids, targeting_counts_for_type},
+    },
     logic::{
         simple_grid::{
             add_row_can_add, add_row_effect_time, add_row_targets_text, ADD_ROW_EMPTY_TEXT,
@@ -28,20 +31,20 @@ use ffxiv_timeline_core::{
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
+        canvas::toolbar::caption,
         controls::{AppButton, ButtonLook},
         focus,
         panels::target_picker::{TargetPicker, TargetPickerProps, POPOVER_PRIORITY},
         popover_fit::fit_popover,
         shared::{observe_state, SelectChanged, SelectField, SelectLook},
-        text::letter_spaced_upper,
         theme::{self, rem, rgb_hex},
     },
 };
 
-/// Height of the type, time and Add controls (26px) and their font size in rem.
-const CONTROL_H: f32 = 26.0;
-const CONTROL_REM: f32 = 0.78;
+/// Height of the type, time and Add controls and the time field's font size in rem.
+const CONTROL_H: f32 = theme::CONTROL_HEIGHT_COMPACT;
+const CONTROL_REM: f32 = 0.8;
 
 pub struct SimpleGridAddRow {
     state: Entity<AppState>,
@@ -52,7 +55,6 @@ pub struct SimpleGridAddRow {
     picker: Option<Entity<TargetPicker>>,
     /// The boss ability type select.
     select: Entity<SelectField>,
-    submit_focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -90,7 +92,6 @@ impl SimpleGridAddRow {
             target_ids: Vec::new(),
             picker: None,
             select,
-            submit_focus: cx.focus_handle(),
             _subs: subs,
         }
     }
@@ -138,6 +139,7 @@ impl SimpleGridAddRow {
             type_id: timeline.boss_ability_types[index].id.clone(),
             effect_time: add_row_effect_time(parsed, Some(timeline.metadata.fight_duration_sec)),
             target_slot_ids: self.target_ids.clone(),
+            ..Default::default()
         };
         self.state
             .update(cx, |s, cx| {
@@ -227,41 +229,43 @@ impl Render for SimpleGridAddRow {
         }
 
         // The options and the value follow the document.
-        let names: Vec<String> = types.iter().map(|t| t.name.clone()).collect();
+        // A tank buster says so, so a buster and an ability of the same name stay apart.
+        let alias_display = self.state.read(cx).app_settings().alias_display;
+        let names: Vec<String> = types
+            .iter()
+            .map(|t| {
+                let name = display_name(&t.name, t.alias.as_deref(), alias_display);
+                if t.tank_buster.is_some() {
+                    format!("{name} (tank buster)")
+                } else {
+                    name
+                }
+            })
+            .collect();
         self.select
             .update(cx, |select, cx| select.set_options(&names, index, cx));
 
-        let label = div()
-            .flex_none()
-            .text_size(rem(0.72))
-            .line_height(theme::line_height(0.0, 0.72))
-            .text_color(rgb_hex(theme::TEXT_MUTED))
-            .child(letter_spaced_upper(
-                window,
-                "Add row",
-                0.04,
-                0.72,
-                FontWeight::NORMAL,
-            ));
-
+        // Wraps inside a narrow toolbar instead of running past the edge of the column.
         let mut row = div()
             .flex()
+            .flex_wrap()
             .flex_none()
+            .max_w_full()
             .items_center()
             .gap(rem(0.5))
-            .child(label)
+            .child(caption("Add row"))
             .child(self.select.clone())
             .child(self.time_input(window, cx));
 
         if counts.max_count > 0 {
             let text = add_row_targets_text(self.target_ids.len());
-            let mut target = div().relative().flex_none().child(
+            // The wrapper stretches the button to the height of the fields beside it.
+            let mut target = div().relative().flex().flex_none().h(px(CONTROL_H)).child(
                 AppButton::new(
                     "sg-addrow-targets",
-                    ButtonLook::Kind(ButtonKind::LinkButton),
+                    ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Compact)),
                 )
                 .label(text)
-                .size_rem(1.0)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.toggle_picker(window, cx);
                 })),
@@ -280,47 +284,19 @@ impl Render for SimpleGridAddRow {
             row = row.child(target);
         }
 
-        let submit_ring = self.submit_focus.is_focused(window) && window.last_input_was_keyboard();
-        let submit = div()
-            .id("sg-addrow-submit")
-            .relative()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(CONTROL_H))
-            .px(rem(0.7))
-            .rounded(px(theme::RADIUS_SM))
-            .border_1()
-            .border_color(rgb_hex(theme::ADDROW_SUBMIT_BORDER))
-            .bg(rgb_hex(theme::ADDROW_SUBMIT_BG))
-            .text_color(rgb_hex(theme::TEXT_STRONG))
-            .font_family("Arial")
-            .text_size(rem(CONTROL_REM))
-            .line_height(theme::line_height(0.0, CONTROL_REM))
-            .track_focus(&self.submit_focus.clone().tab_stop(can_add))
-            .child("Add")
-            .when(!can_add, |d| d.opacity(0.45).cursor_not_allowed())
-            .when(can_add, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb_hex(theme::ADDROW_SUBMIT_HOVER)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add(window, cx)))
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                            this.add(window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-            })
-            .when(submit_ring && can_add, |d| {
-                d.child(focus::focus_ring(theme::RADIUS_SM))
-            });
+        let submit = AppButton::new(
+            "sg-addrow-submit",
+            ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Compact)),
+        )
+        .label("Add")
+        .disabled(!can_add)
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add(window, cx)));
         row.child(submit).into_any_element()
     }
 }
 
 impl SimpleGridAddRow {
-    /// The effect time input: 4.5rem x 26px, placeholder `m:ss`.
+    /// The effect time input: 4.5rem wide, the compact field height, placeholder `m:ss`.
     fn time_input(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let focused = self.time.focus_handle(cx).is_focused(window);
         div()
@@ -335,12 +311,11 @@ impl SimpleGridAddRow {
             .rounded(px(theme::RADIUS_SM))
             .border_1()
             .border_color(rgb_hex(theme::BORDER_FIELD))
-            .bg(rgb_hex(theme::BG_BUTTON))
+            .bg(rgb_hex(theme::BG_FIELD))
             .child(
                 Input::new(&self.time)
                     .appearance(false)
-                    .font_family("Arial")
-                    .text_color(rgb_hex(theme::TEXT_TOGGLE))
+                    .text_color(rgb_hex(theme::TEXT))
                     .text_size(rem(CONTROL_REM))
                     .line_height(theme::line_height(0.0, CONTROL_REM))
                     .p_0()

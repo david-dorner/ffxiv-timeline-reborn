@@ -104,12 +104,15 @@ mod tests {
                 boss_targetable: true,
                 tank_buster: None,
                 description: None,
+                alias: None,
+                multi_hit: None,
             })
             .unwrap();
         s.add_boss_ability_instance(BossInstanceInput {
             type_id,
             effect_time: 30.0,
             target_slot_ids: Vec::new(),
+            ..Default::default()
         })
         .unwrap();
         s

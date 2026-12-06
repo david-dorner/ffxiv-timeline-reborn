@@ -46,13 +46,14 @@ use super::barrier_size::{
     slot_strength, tank_potency_hp, HealMods, CRIT_HEAL_MULTIPLIER, MIND_DEFAULT,
 };
 use super::cast_resolution::{resolve_casts, CastResolution, ResolvedCast, WindowEndCause};
-use super::coverage::{hit_lands_on, mit_covers_until, resolve_hit};
+use super::coverage::{hit_lands_on, mit_covers_until, per_person_share, resolve_hit};
+use super::hit_series::{flat_hits, hit_order};
 use super::mit_windows::{precompute_mit_windows, InstanceWindow, MitWindows};
 use super::types::{
     derive_role, instance_active_duration_seconds, instance_reaches, mit_percent_for,
     non_stacking_group, resolve_boss_ability, round_half_up, Barrier, BarrierBasis, BarrierKind,
     BarrierStatus, BossAbilityInstance, BossAbilityType, EffectKind, EffectStart, HitTrigger,
-    MitAffects, MitPerType, MitigationInstance, MitigationType, Role, Roster, TargetPattern,
+    MitAffects, MitPerType, MitigationInstance, MitigationType, Role, Roster,
 };
 
 /// Drain priority of a barrier without an explicit status: after every listed one.
@@ -840,6 +841,9 @@ pub fn compute_damage_timeline_resolved(
     windows: &MitWindows,
     out_instance_states: Option<&mut HashMap<String, MitInstanceState>>,
 ) -> HashMap<String, PlayerResults> {
+    // Each hit of a multi-hit placement is walked as a hit of its own.
+    let hits = flat_hits(hits);
+    let hits: &[BossAbilityInstance] = &hits;
     let type_by_id: HashMap<&str, &BossAbilityType> =
         hit_types.iter().map(|t| (t.id.as_str(), t)).collect();
     let mut out: HashMap<String, PlayerResults> = HashMap::new();
@@ -1121,11 +1125,12 @@ pub fn compute_damage_timeline_resolved(
         instance_windows,
     };
 
-    // Chronological order. Tiebreak hits and barrier-seeds by their natural input
-    // order -- barrier seeds at t are applied before hit at t (so a shield and the
-    // boss hit landing on the same second protects the player).
+    // Chronological order, a tank buster before the other hits of its second (see
+    // `hit_order`), else by natural input order -- barrier seeds at t are applied
+    // before hit at t (so a shield and the boss hit landing on the same second
+    // protects the player).
     let mut sorted_hits: Vec<&BossAbilityInstance> = hits.iter().collect();
-    sorted_hits.sort_by(|a, b| cmp_f64(a.effect_time, b.effect_time));
+    sorted_hits.sort_by(|a, b| hit_order(a, b, hit_types));
     barrier_events.sort_by(|a, b| cmp_f64(a.at, b.at));
     let sorted_seeds = barrier_events;
 
@@ -1157,16 +1162,9 @@ pub fn compute_damage_timeline_resolved(
 
         let resolved_hit = resolve_hit(inst, ty, roster);
         // Stack splits the type's base damage evenly across the picked targets;
-        // each player then applies their own mits to their share. Guarded against
-        // zero targets (conflict-flagged as `unset_target`) -- the per-player loop
-        // skips when no slots are picked, but the divisor stays safe regardless.
-        let target_count = resolved_hit.target_slot_ids.len();
-        let base_damage = if resolved_hit.target_pattern == TargetPattern::Stack && target_count > 0
-        {
-            resolve_boss_ability(inst, ty).damage / target_count as f64
-        } else {
-            resolve_boss_ability(inst, ty).damage
-        };
+        // each player then applies their own mits to their share.
+        let resolved_ability = resolve_boss_ability(inst, ty);
+        let base_damage = per_person_share(&resolved_hit, resolved_ability.damage);
         let mut result: PlayerResults = [None; 8];
 
         // The instances whose window contains this hit, in `all_mits` order (the
@@ -1195,7 +1193,7 @@ pub fn compute_damage_timeline_resolved(
                 // apply. Single check at the per-hit level (boss_debuff mits never
                 // seed barriers -- instance_reaches returns false -- so the
                 // seeding path is already a no-op for them).
-                if mt.affects == MitAffects::BossDebuff && !ty.boss_targetable {
+                if mt.affects == MitAffects::BossDebuff && !resolved_ability.boss_targetable {
                     continue;
                 }
                 let window = &windows_of[mi];
@@ -1871,9 +1869,12 @@ pub fn fold_damage_by_time(
     roster: &Roster,
     death_triggers: &[DeathTriggerWindow],
 ) -> (DamageByTime, Vec<(String, f64)>) {
+    let hits = flat_hits(hits);
+    let hits: &[BossAbilityInstance] = &hits;
     // Preserve input order within each time bucket -- the engine processes
     // simultaneous hits in input order (stable sort), so the bucket's last entry
-    // carries the post-all-hits shield state. The buckets keep the instances
+    // carries the post-all-hits shield state. Pass the hits in `ordered_hits`
+    // order so a tank buster sorted first by the walk is first here as well. The buckets keep the instances
     // themselves so the fold can OR-merge their no_full_heal flags.
     let mut bucket_index: HashMap<u64, usize> = HashMap::new();
     let mut buckets: Vec<(f64, Vec<&BossAbilityInstance>)> = Vec::new();

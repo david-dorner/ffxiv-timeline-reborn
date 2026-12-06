@@ -46,8 +46,7 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     canvas, deferred, div, point, prelude::*, px, Bounds, Context, DispatchPhase, FocusHandle,
-    FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, Pixels, Render, Subscription,
-    Window,
+    Hsla, IntoElement, MouseButton, MouseDownEvent, Pixels, Render, Subscription, Window,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -61,11 +60,9 @@ use ffxiv_timeline_core::{
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
-        controls::{AppButton, ButtonLook},
         focus::{focus_ring_shadows, focus_ring_style},
+        modal::popover_header,
         shared::{job_color, JobIcon, ValueCallback, WindowCallback},
-        text::letter_spaced_upper,
         theme::{self, rgb_hex},
     },
 };
@@ -221,31 +218,10 @@ impl Render for TargetPicker {
         let keep_at_least = usize::from(self.limit_mode);
 
         let this = cx.weak_entity();
-        let close_button = {
+        let header_row = popover_header(window, "target-picker-close", header, {
             let on_close = props.on_close.clone();
-            AppButton::new(
-                "target-picker-close",
-                ButtonLook::Kind(ButtonKind::CloseGlyphTiny),
-            )
-            .label("×")
-            .on_click(move |_, window, cx| on_close(window, cx))
-        };
-        let header_row = div()
-            .flex()
-            .flex_row()
-            .justify_between()
-            .items_center()
-            .text_size(theme::rem(0.72))
-            .line_height(theme::line_height(0.0, 0.72))
-            .text_color(rgb_hex(theme::TEXT_LABEL))
-            .child(letter_spaced_upper(
-                window,
-                header,
-                0.04,
-                0.72,
-                FontWeight::NORMAL,
-            ))
-            .child(close_button);
+            move |window, cx| on_close(window, cx)
+        });
 
         let columns: u16 = if self.single_column { 1 } else { 2 };
         // In the conflicts panel the single-column grid uses the wider .35rem row gap.

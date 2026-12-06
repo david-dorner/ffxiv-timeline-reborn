@@ -1,4 +1,4 @@
-//! Rasterising the Simple grid to a PNG (Image Export).
+//! Rasterising the Simple grid to a PNG (the Simple view's image export).
 //!
 //! The capture renders the grid in a second, never-shown gpui window (`show: false`, so
 //! nothing ever appears on screen), sized to the whole grid regardless of the live scroll
@@ -29,11 +29,10 @@ use gpui::{
 use gpui_component::Root;
 use image::{ImageFormat, RgbaImage};
 
-use ffxiv_timeline_core::{
-    domain::types::{JobOrUnset, TimelineFile},
-    logic::share_image::{
-        clamp_pixel_ratio, tank_self_cooldown_ids, MAX_CANVAS_PX, TITLE_BAND_PX, TITLE_FONT_PX,
-        TITLE_PAD_PX,
+use ffxiv_timeline_core::logic::{
+    mit_display::{non_group_mit_ids, tank_buster_type_ids},
+    share_image::{
+        clamp_pixel_ratio, tile_origins, MAX_CANVAS_PX, TITLE_BAND_PX, TITLE_FONT_PX, TITLE_PAD_PX,
     },
 };
 
@@ -41,7 +40,7 @@ use crate::{
     app::state::AppState,
     ui::{
         simple_grid::{
-            model::{DisplayOptions, GridItem, GridModel, RowFilter},
+            model::{phase_position_of, DisplayOptions, GridModel, RowFilter},
             StaticGrid,
         },
         theme::{self, rgb_hex},
@@ -51,13 +50,12 @@ use crate::{
 /// Builds the capture window's content view.
 pub type ContentBuilder = Box<dyn FnOnce(&mut Window, &mut gpui::App) -> AnyView>;
 
-/// What the capture needs from the Image Export modal.
+/// What the capture needs from the export controls.
 pub struct CaptureOptions {
     /// `""` (or blank) means no title band.
     pub title: String,
     /// Builds the content to rasterise in the capture window: the Simple grid in its export
-    /// form (the editing chrome dropped, mitigation-free rows dropped when
-    /// `auto_hide_empty_rows` is on). It must lay out at its natural size.
+    /// form (the editing chrome dropped). It must lay out at its natural size.
     pub content: ContentBuilder,
 }
 
@@ -284,12 +282,10 @@ async fn render(
     }
 
     // Tile by tile: shift the content, draw, read the frame back, paste the visible part.
+    let (step_x, step_y) = (tile_w as u32, tile_h as u32);
     let mut out = RgbaImage::new(device_w, device_h);
-    let mut y = 0_u32;
-    let mut step_y = 1_u32;
-    while y < device_h {
-        let mut x = 0_u32;
-        while x < device_w {
+    for y in tile_origins(device_h, step_y) {
+        for x in tile_origins(device_w, step_x) {
             let at = point(px(x as f32 / ratio), px(y as f32 / ratio));
             cx.update(|cx| {
                 root.update(cx, |root, cx| {
@@ -301,6 +297,11 @@ async fn render(
             let frame = cx
                 .update(|cx| {
                     cx.update_window(any, |_, window, cx| {
+                        // The platform resets the scale factor to the display's whenever
+                        // the window reports a bounds change (e.g. while the live window is
+                        // being resized), so it is set again for every tile, in the same
+                        // step as the draw, where no platform event can intervene.
+                        window.set_scale_factor(ratio);
                         let needed = window.draw(cx);
                         needed.clear(cx);
                         window.render_to_image()
@@ -308,17 +309,17 @@ async fn render(
                 })
                 .map_err(|e| format!("capture window gone: {e}"))?
                 .map_err(|e| format!("render failed: {e}"))?;
+            if (frame.width(), frame.height()) != (step_x, step_y) {
+                return Err("the capture window changed size during the capture".into());
+            }
             let w = frame.width().min(device_w - x);
             let h = frame.height().min(device_h - y);
             let part = image::imageops::crop_imm(&frame, 0, 0, w, h).to_image();
             image::imageops::replace(&mut out, &part, i64::from(x), i64::from(y));
-            x += frame.width().max(1);
-            step_y = frame.height().max(1);
             cx.background_executor()
                 .timer(Duration::from_millis(1))
                 .await;
         }
-        y += step_y;
     }
 
     Ok(out)
@@ -368,48 +369,10 @@ pub fn write_clipboard(cx: &mut gpui::App, item: ClipboardItem) {
     }
 }
 
-/// What an image holds beyond the live view's own settings. Kept for the session only.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExportSelection {
-    /// The phase to export (its id), `None` for every phase.
-    pub phase_id: Option<String>,
-    /// Boss ability types whose rows are left out.
-    pub hidden_type_ids: HashSet<String>,
-    /// Leave out the roster slots with no job.
-    pub hide_unset_slots: bool,
-    /// Leave out the casts of tank slots that reach nobody but the tank.
-    pub exclude_tank_cooldowns: bool,
-}
-
-impl ExportSelection {
-    /// The selected phase as an ordinal (1-based); a phase that is gone counts as none.
-    pub fn phase_ordinal(&self, timeline: &TimelineFile) -> Option<usize> {
-        let id = self.phase_id.as_deref()?;
-        timeline
-            .phases
-            .iter()
-            .position(|p| p.id == id)
-            .map(|i| i + 1)
-    }
-
-    /// The selection with whatever the timeline no longer has dropped.
-    pub fn pruned(mut self, timeline: &TimelineFile) -> Self {
-        if self.phase_ordinal(timeline).is_none() {
-            self.phase_id = None;
-        }
-        self.hidden_type_ids
-            .retain(|id| timeline.boss_ability_types.iter().any(|t| &t.id == id));
-        self
-    }
-}
-
 /// The content the capture window renders: the Simple grid in its export form (`StaticGrid`:
-/// no toolbar, add overlays, placement slots, filler column or selection). The live view's
-/// column width, icon size, hidden slots and Coverage marker setting apply, and a cast is
-/// listed only while one of its effects goes. `selection` narrows the rows; with
-/// `auto_hide_empty_rows` the rows without any chip are dropped (Phase headers stay with
-/// the rows left). The rows are striped again so the stripes stay even.
-pub fn grid_content(auto_hide_empty_rows: bool, selection: ExportSelection) -> ContentBuilder {
+/// no toolbar, add overlays, placement slots, filler column or selection), built from the
+/// same view settings the live grid uses, so the image shows what the Simple view shows.
+pub fn grid_content() -> ContentBuilder {
     Box::new(move |_, cx| {
         let state = AppState::get(cx).read(cx);
         let timeline = state.timeline();
@@ -420,51 +383,40 @@ pub fn grid_content(auto_hide_empty_rows: bool, selection: ExportSelection) -> C
             column_width: view.column_width.column_width as f32,
             icon_size: view.simple_icon_size.icon_size as f32,
             show_coverage_markers: view.coverage_markers.show_coverage_markers,
+            columns: view.simple_columns.clone(),
+            row_toggles: false,
         };
         let Some(timeline) = timeline else {
             return cx.new(|_| gpui::Empty).into();
         };
-        let mut hidden_slots = view.lanes.hidden_slot_ids.clone();
-        if selection.hide_unset_slots {
-            hidden_slots.extend(
-                timeline
-                    .roster
-                    .iter()
-                    .filter(|s| s.job == JobOrUnset::Unset)
-                    .map(|s| s.id.clone()),
-            );
-        }
-        let selection = selection.pruned(&timeline);
-        let hidden_mit_ids = if selection.exclude_tank_cooldowns {
-            tank_self_cooldown_ids(&timeline.roster, &timeline.mitigation_instances)
+        let hidden_type_ids = if view.hide_tank_busters {
+            tank_buster_type_ids(&timeline.boss_ability_types)
         } else {
             HashSet::new()
         };
-        let mut model = GridModel::build_filtered(
+        let hidden_mit_ids = if view.group_mitigation_only {
+            non_group_mit_ids(&timeline.roster, &timeline.mitigation_instances)
+        } else {
+            HashSet::new()
+        };
+        let model = GridModel::build_filtered(
             &timeline,
-            &hidden_slots,
+            &view.lanes.hidden_slot_ids,
             display.show_coverage_markers,
             None,
             &colors,
+            state.app_settings().alias_display,
             Some(&evaluation),
+            view.show_lead_time
+                .then_some(state.app_settings().lead_time_threshold_sec),
             Some(RowFilter {
-                phase_ordinal: selection.phase_ordinal(&timeline),
-                hidden_type_ids: &selection.hidden_type_ids,
+                phase_position: phase_position_of(&timeline.phases, view.phase_focus.as_deref()),
+                hidden_type_ids: &hidden_type_ids,
                 hidden_mit_ids: &hidden_mit_ids,
+                all_hits: view.simple_all_hits,
+                expansion: &view.series_expansion,
             }),
         );
-        if auto_hide_empty_rows {
-            model
-                .items
-                .retain(|item| !matches!(item, GridItem::Hit(row) if row.empty));
-        }
-        let mut stripe = 0;
-        for item in &mut model.items {
-            if let GridItem::Hit(row) = item {
-                row.row_index = stripe;
-                stripe += 1;
-            }
-        }
         cx.new(|_| StaticGrid::new(model, display)).into()
     })
 }

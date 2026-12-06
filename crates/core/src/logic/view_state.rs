@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use super::timeline_constants::{
     clamp_zoom, DEFAULT_PX_PER_SEC, FALLBACK_MIN_PX_PER_SEC, ZOOM_BUTTON_FACTOR,
 };
-use crate::domain::types::{round_half_up, TimelineFile, DEFAULT_FIGHT_DURATION_SEC};
+use crate::domain::types::{round_half_up, Phase, TimelineFile, DEFAULT_FIGHT_DURATION_SEC};
 
 /// Rounds half up, then clamps to `[min, max]`, for the slider-backed stores.
 /// A NaN input returns `None` (the caller keeps the current value). Infinities
@@ -26,6 +26,31 @@ fn clamp_round(next: f64, min: f64, max: f64) -> Option<f64> {
         return None;
     }
     Some(max.min(round_half_up(next)).max(min))
+}
+
+// ─── Phase focus ────────────────────────────────────────────────────────────
+
+/// The `(start, end)` seconds of the focused phase, or `None` when nothing is
+/// focused, there are no phases, or the focused id no longer exists. The first
+/// phase starts at `-pre_pull_sec` (it owns the pre-pull lead-in) and the last
+/// ends at `fight_end_sec`.
+pub fn focused_phase_range(
+    phases: &[Phase],
+    focus_id: Option<&str>,
+    fight_end_sec: f64,
+    pre_pull_sec: f64,
+) -> Option<(f64, f64)> {
+    let id = focus_id?;
+    let index = phases.iter().position(|p| p.id == id)?;
+    let start = if index == 0 {
+        -pre_pull_sec
+    } else {
+        phases[index].start_time
+    };
+    let end = phases
+        .get(index + 1)
+        .map_or(fight_end_sec, |next| next.start_time);
+    Some((start, end))
 }
 
 // ─── Editor view ────────────────────────────────────────────────────────────
@@ -125,6 +150,26 @@ impl ZoomState {
             lane_duration_sec,
             start_sec,
             lane_width_px: (lane_duration_sec - start_sec) * self.px_per_sec,
+        }
+    }
+
+    /// [`metrics`](Self::metrics) narrowed to `range` (a focused phase's
+    /// `(start, end)` seconds); the lane then spans only that range. `None` is
+    /// the full fight.
+    pub fn metrics_in(
+        &self,
+        timeline: Option<&TimelineFile>,
+        range: Option<(f64, f64)>,
+    ) -> ZoomMetrics {
+        let full = self.metrics(timeline);
+        let Some((start_sec, lane_duration_sec)) = range else {
+            return full;
+        };
+        ZoomMetrics {
+            px_per_sec: full.px_per_sec,
+            lane_duration_sec,
+            start_sec,
+            lane_width_px: (lane_duration_sec - start_sec) * full.px_per_sec,
         }
     }
 }
@@ -398,7 +443,7 @@ mod tests {
     use super::*;
     use crate::data::mit_library::get_mits_for_job;
     use crate::domain::job_hp::JobHpDefaults;
-    use crate::domain::types::{DamageType, Job, TargetPattern};
+    use crate::domain::types::{DamageType, Job, PhaseKind, TargetPattern};
     use crate::persistence::serialize::serialize;
     use crate::state::timeline_store::{
         BossInstanceInput, BossTypeInput, MitInstanceInput, TimelineStore,
@@ -442,6 +487,8 @@ mod tests {
                 boss_targetable: true,
                 tank_buster: None,
                 description: None,
+                alias: None,
+                multi_hit: None,
             })
             .expect("boss type");
         store
@@ -449,6 +496,7 @@ mod tests {
                 type_id: boss_type_id,
                 effect_time: 30.0,
                 target_slot_ids: vec![],
+                ..Default::default()
             })
             .expect("boss instance");
 
@@ -537,6 +585,31 @@ mod tests {
         assert_eq!(m.lane_duration_sec, 100.0);
         assert_eq!(m.start_sec, -15.0);
         assert_eq!(m.lane_width_px, 115.0 * 12.0);
+    }
+
+    #[test]
+    fn zoom_metrics_in_a_focused_range_span_only_that_range() {
+        let mut tl = TimelineStore::new();
+        tl.new_timeline("t");
+        tl.set_fight_duration(300.0);
+        let tl = tl.timeline().map(|t| (**t).clone()).expect("timeline");
+        let z = ZoomState::default();
+        assert_eq!(z.metrics_in(Some(&tl), None), z.metrics(Some(&tl)));
+        let m = z.metrics_in(Some(&tl), Some((100.0, 160.0)));
+        assert_eq!(m.start_sec, 100.0);
+        assert_eq!(m.lane_duration_sec, 160.0);
+        assert_eq!(m.lane_width_px, 60.0 * 12.0);
+    }
+
+    #[test]
+    fn a_focused_range_sets_the_zoom_floor_from_its_own_span() {
+        use crate::logic::canvas::min_px_per_sec_for_viewport;
+        let (s, e) = (100.0, 160.0);
+        let full = min_px_per_sec_for_viewport(1000.0, ChipPosition::Interleaved, 300.0, 0.0);
+        let focused = min_px_per_sec_for_viewport(1000.0, ChipPosition::Interleaved, e, -s);
+        assert!(focused.unwrap() > full.unwrap());
+        let track = 1000.0 - crate::logic::canvas::label_region_px(ChipPosition::Interleaved);
+        assert!((focused.unwrap() - track / 60.0).abs() < 1e-9);
     }
 
     #[test]
@@ -644,5 +717,42 @@ mod tests {
         assert_eq!(AppearanceTheme::default(), AppearanceTheme::Dark);
         assert_eq!(AppearanceTheme::Light.as_str(), "light");
         assert_eq!(EditorView::Simple.as_str(), "simple");
+    }
+
+    // ─── Phase focus ────────────────────────────────────────────────────────
+
+    fn phase(id: &str, start_time: f64) -> Phase {
+        Phase {
+            id: id.to_string(),
+            start_time,
+            name: id.to_string(),
+            kind: PhaseKind::Phase,
+        }
+    }
+
+    #[test]
+    fn focused_phase_range_covers_first_middle_and_last_phases() {
+        let phases = [phase("a", 0.0), phase("b", 60.0), phase("c", 150.0)];
+        let range = |id| focused_phase_range(&phases, Some(id), 400.0, 10.0);
+        assert_eq!(range("a"), Some((-10.0, 60.0)));
+        assert_eq!(range("b"), Some((60.0, 150.0)));
+        assert_eq!(range("c"), Some((150.0, 400.0)));
+    }
+
+    #[test]
+    fn a_single_phase_spans_the_whole_fight() {
+        let phases = [phase("a", 0.0)];
+        assert_eq!(
+            focused_phase_range(&phases, Some("a"), 300.0, 5.0),
+            Some((-5.0, 300.0))
+        );
+    }
+
+    #[test]
+    fn focused_phase_range_is_none_without_a_matching_phase() {
+        let phases = [phase("a", 0.0), phase("b", 60.0)];
+        assert_eq!(focused_phase_range(&phases, None, 300.0, 5.0), None);
+        assert_eq!(focused_phase_range(&phases, Some("gone"), 300.0, 5.0), None);
+        assert_eq!(focused_phase_range(&[], Some("a"), 300.0, 5.0), None);
     }
 }

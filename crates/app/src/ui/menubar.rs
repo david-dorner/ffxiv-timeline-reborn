@@ -29,10 +29,11 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 
 use super::{
+    focus::{focus_ring_shadows, focus_ring_style},
     icons::{icon_inherit, IconName},
     snap::snap_stack,
     theme::{self, rgb_hex},
-    toggle::ToolbarToggle,
+    toggle::Segmented,
 };
 
 /// Draw priority of the menu bar, above modal backdrops.
@@ -48,6 +49,8 @@ pub enum MenuEntry {
     Item {
         label: SharedString,
         disabled: bool,
+        /// Right-aligned key hint, such as "Ctrl+S".
+        shortcut: Option<SharedString>,
         on_click: Action,
     },
     /// A separator line.
@@ -90,6 +93,7 @@ impl MenuEntry {
         MenuEntry::Item {
             label: label.into(),
             disabled: false,
+            shortcut: None,
             on_click: Rc::new(on_click),
         }
     }
@@ -109,6 +113,14 @@ impl MenuEntry {
     pub fn disabled(mut self, value: bool) -> Self {
         if let MenuEntry::Item { disabled, .. } = &mut self {
             *disabled = value;
+        }
+        self
+    }
+
+    /// Shows a key hint on the right of the item (no effect on other entries).
+    pub fn shortcut(mut self, hint: impl Into<SharedString>) -> Self {
+        if let MenuEntry::Item { shortcut, .. } = &mut self {
+            *shortcut = Some(hint.into());
         }
         self
     }
@@ -354,15 +366,18 @@ fn choice_row(
                 .flex_none()
                 .items_center()
                 .gap(theme::rem(0.25))
-                .children(options.iter().enumerate().map(|(i, option)| {
-                    let on_click = option.on_click.clone();
-                    ToolbarToggle::new(
-                        ("menu-bar-choice", menu * 100_000 + row * 100 + i),
-                        option.label.clone(),
+                .child({
+                    let handlers: Vec<_> = options.iter().map(|o| o.on_click.clone()).collect();
+                    Segmented::new(
+                        ("menu-bar-choice", menu * 100 + row),
+                        options.iter().map(|o| o.label.clone()),
+                        options
+                            .iter()
+                            .position(|o| o.selected)
+                            .unwrap_or(usize::MAX),
                     )
-                    .selected(option.selected)
-                    .on_click(move |_, window, cx| on_click(window, cx))
-                })),
+                    .on_select(move |i, window, cx| handlers[i](window, cx))
+                }),
         )
 }
 
@@ -460,6 +475,7 @@ impl Render for MenuBar {
                         MenuEntry::Item {
                             label,
                             disabled,
+                            shortcut,
                             on_click,
                         } => {
                             let on_click = on_click.clone();
@@ -499,7 +515,16 @@ impl Render for MenuBar {
                                                 this.update(cx, |bar, cx| bar.close(cx));
                                             })
                                     })
-                                    .child(label.clone()),
+                                    .child(label.clone())
+                                    .when_some(shortcut.clone(), |d, hint| {
+                                        d.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(theme::rem(2.0))
+                                                .into_any_element(),
+                                        )
+                                        .child(div().opacity(0.6).child(hint))
+                                    }),
                             );
                         }
                     }
@@ -641,10 +666,10 @@ impl RenderOnce for MenuBarIconButton {
             .text_color(rgb_hex(theme::TEXT_ICON))
             .cursor_pointer()
             .hover(|s| {
-                s.bg(rgb_hex(theme::BG_BUTTON))
+                s.bg(rgb_hex(theme::BG_BUTTON_HOVER))
                     .text_color(rgb_hex(theme::TEXT_STRONG))
             })
-            .focus_visible(|s| s.shadow(vec![inset_ring()]))
+            .focus_visible(|s| focus_ring_style(s, focus_ring_shadows()))
             .when_some(self.icon, |d, (name, size)| {
                 d.child(
                     icon_inherit(name, size)
@@ -721,8 +746,7 @@ impl RenderOnce for MenuBarUpdateButton {
                 s.bg(rgb_hex(theme::ACCENT_HOVER_BG))
                     .text_color(rgb_hex(theme::ACCENT_TEXT_HOVER))
             })
-            // Keyboard focus: the 1px accent ring replaces the border colour.
-            .focus_visible(|s| s.border_color(rgb_hex(theme::ACCENT_FOCUS)))
+            .focus_visible(|s| focus_ring_style(s, focus_ring_shadows()))
             .child(self.label);
         if let Some(f) = self.on_click {
             el = el.on_click(move |e, w, cx| f(e, w, cx));

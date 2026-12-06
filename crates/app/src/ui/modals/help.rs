@@ -8,12 +8,14 @@
 //! Escape handler.
 
 use ffxiv_timeline_core::domain::types::TIMELINE_SCHEMA_VERSION;
-use gpui::{div, prelude::*, relative, Context, IntoElement, Render, SharedString, Window};
+use gpui::{
+    div, prelude::*, relative, Context, FontWeight, IntoElement, Render, SharedString, Window,
+};
 
 use crate::{
-    app::state::AppState,
+    app::{editor::SHORTCUTS, state::AppState},
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
         modal::{form_actions, Modal},
         theme::{self, rgb_hex},
@@ -41,6 +43,9 @@ fn close(cx: &mut gpui::App) {
     AppState::get(cx).update(cx, |s, cx| s.close_modal(cx));
 }
 
+/// Width every key cap is at least, so the descriptions line up.
+const KEY_CAP_MIN_REM: f32 = 6.0;
+
 /// One shortcut row: a key cap and its description.
 fn shortcut_row(key: &'static str, description: &'static str) -> impl IntoElement {
     div()
@@ -50,6 +55,7 @@ fn shortcut_row(key: &'static str, description: &'static str) -> impl IntoElemen
             div()
                 .flex_none()
                 .self_start()
+                .min_w(theme::rem(KEY_CAP_MIN_REM))
                 .whitespace_nowrap()
                 .font_family(theme::FONT_MONO)
                 .text_size(theme::rem(0.8))
@@ -75,6 +81,27 @@ fn shortcut_row(key: &'static str, description: &'static str) -> impl IntoElemen
         )
 }
 
+/// The shortcut table, one heading per group.
+fn shortcut_list() -> impl IntoElement {
+    let mut list = div().flex().flex_col().gap(theme::rem(0.4));
+    let mut group = "";
+    for s in SHORTCUTS {
+        if s.group != group {
+            group = s.group;
+            list = list.child(
+                div()
+                    .when(s.group != SHORTCUTS[0].group, |d| d.mt(theme::rem(0.6)))
+                    .text_size(theme::rem(0.8))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb_hex(theme::TEXT_MENU_HOVER))
+                    .child(s.group),
+            );
+        }
+        list = list.child(shortcut_row(s.keys, s.description));
+    }
+    list
+}
+
 /// The About body: 0.85rem, line height 1.5, paragraphs 0.5rem apart.
 fn about_body() -> impl IntoElement {
     let paragraph = |text: SharedString| div().child(text);
@@ -96,29 +123,19 @@ fn about_body() -> impl IntoElement {
 impl Render for HelpModal {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let (title, body) = match self.page {
-            HelpPage::Shortcuts => (
-                "Keyboard Shortcuts",
-                shortcut_row(
-                    "Ctrl / Alt + wheel",
-                    "Zoom the timeline in and out, centered on the cursor.",
-                )
-                .into_any_element(),
-            ),
+            HelpPage::Shortcuts => ("Keyboard Shortcuts", shortcut_list().into_any_element()),
             HelpPage::About => ("FFXIV Timeline Reborn", about_body().into_any_element()),
         };
         Modal::new("help", 520.0)
-            .title_plain(title, 1.1)
-            .escape_closes(false)
+            .title(title)
             .on_close(|_, cx| close(cx))
             .child(body)
-            .child(form_actions(
-                0.5,
-                [
-                    AppButton::new("help-close", ButtonLook::Kind(ButtonKind::HelpPrimary))
-                        .label("Close")
-                        .on_click(|_, _, cx| close(cx))
-                        .into_any_element(),
-                ],
-            ))
+            .child(form_actions([AppButton::new(
+                "help-close",
+                ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)),
+            )
+            .label("Close")
+            .on_click(|_, _, cx| close(cx))
+            .into_any_element()]))
     }
 }

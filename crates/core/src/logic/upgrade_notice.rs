@@ -21,14 +21,15 @@ fn has_gauge_job(roster: &[PlayerSlot]) -> bool {
     })
 }
 
-/// The lines of the notice, `None` when the file was not upgraded. The head comes
-/// first, then only the parts whose count is not zero, then the gauge line when the
-/// roster has a job with a gauge.
+/// The lines of the notice, `None` when the file was not upgraded from version 2
+/// (the step from version 3 only adds optional keys and changes nothing the planner
+/// would notice). The head comes first, then only the parts whose count is not
+/// zero, then the gauge line when the roster has a job with a gauge.
 pub fn upgrade_notice_lines(
     summary: &UpgradeSummary,
     roster: &[PlayerSlot],
 ) -> Option<Vec<String>> {
-    if !summary.upgraded() {
+    if summary.from_version > 2 {
         return None;
     }
     let mut lines = vec![UPGRADE_NOTICE_HEAD.to_string()];
@@ -78,11 +79,10 @@ pub fn upgrade_notice_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::types::TIMELINE_SCHEMA_VERSION;
 
     fn upgraded() -> UpgradeSummary {
         UpgradeSummary {
-            from_version: TIMELINE_SCHEMA_VERSION - 1,
+            from_version: 2,
             ..UpgradeSummary::default()
         }
     }
@@ -100,6 +100,16 @@ mod tests {
             upgrade_notice_lines(&UpgradeSummary::default(), &roster(&[Job::SCH])),
             None
         );
+    }
+
+    #[test]
+    fn a_version_3_file_has_no_notice() {
+        let summary = UpgradeSummary {
+            from_version: 3,
+            ..UpgradeSummary::default()
+        };
+        assert!(summary.upgraded());
+        assert_eq!(upgrade_notice_lines(&summary, &roster(&[Job::SCH])), None);
     }
 
     #[test]

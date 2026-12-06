@@ -14,8 +14,8 @@ use ffxiv_timeline_core::{
     prefs::ability_colors::{AbilityColorConfig, SurfacedScheme},
 };
 use gpui::{
-    div, prelude::*, px, AnyElement, ClickEvent, Context, ElementId, Entity, FocusHandle,
-    FontWeight, IntoElement, KeyDownEvent, Render, Subscription, Window,
+    div, prelude::*, px, AnyElement, Context, ElementId, Entity, FocusHandle, FontWeight,
+    IntoElement, KeyDownEvent, Render, Subscription, Window,
 };
 use gpui_component::{
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
@@ -25,9 +25,9 @@ use gpui_component::{
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
-        controls::{AppButton, ButtonLook},
-        focus::control_focus_ring,
+        buttons::{ButtonKind, ButtonSize},
+        checkbox::Radio,
+        controls::{delete_glyph, AppButton, ButtonLook},
         modal::{form_actions, modal_header, Modal},
         shared::capitalize,
         text::letter_spaced_upper,
@@ -187,50 +187,15 @@ impl AbilityColorsModal {
     }
 
     /// One option of the surfaced-scheme chooser: a radio circle and its label.
-    fn scheme_radio(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn scheme_radio(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let (scheme, label) = SCHEMES[index];
         let checked = self.draft.surfaced_scheme == scheme;
         let focus = self.scheme_focus[index].clone();
-        let focus_visible = focus.is_focused(window) && window.last_input_was_keyboard();
-        let (border, disc) = if checked {
-            (theme::RADIO_CHECKED, theme::RADIO_CHECKED)
-        } else {
-            (theme::SLIDER_TRACK_BORDER, theme::SLIDER_TRACK)
-        };
-        let hover_border = if checked {
-            theme::RADIO_CHECKED_HOVER
-        } else {
-            theme::RADIO_BORDER_HOVER
-        };
-        // 13px circle: 1px border, 2px `#3b3b3b` ring, 7px disc when checked.
-        let circle = div()
-            .id(("scheme-radio-circle", index))
-            .relative()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(13.0))
-            .rounded_full()
-            .border_1()
-            .border_color(rgb_hex(border))
-            .bg(rgb_hex(theme::SLIDER_TRACK))
-            .hover(move |s| s.border_color(rgb_hex(hover_border)))
-            .when(checked, |d| {
-                d.child(div().size(px(7.0)).rounded_full().bg(rgb_hex(disc)))
-            })
-            .when(focus_visible, |d| d.child(control_focus_ring(6.5)));
+        let this = cx.weak_entity();
         div()
             .id(("scheme-radio", index))
-            .track_focus(&focus.tab_stop(checked))
             .flex()
             .flex_none()
-            .items_center()
-            .gap(theme::rem(0.35))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.set_scheme(index, window, cx)
-            }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let last = SCHEMES.len() - 1;
                 let target = match ev.keystroke.key.as_str() {
@@ -244,21 +209,15 @@ impl AbilityColorsModal {
                     cx.stop_propagation();
                 }
             }))
-            // Margin around the circle: `3px 3px 0 5px`.
             .child(
-                div()
-                    .flex_none()
-                    .mt(px(3.0))
-                    .mr(px(3.0))
-                    .ml(px(5.0))
-                    .child(circle),
-            )
-            .child(
-                div()
-                    .text_size(theme::rem(0.85))
-                    .line_height(theme::line_height(0.0, 0.85))
-                    .text_color(rgb_hex(theme::TEXT_LABEL))
-                    .child(label),
+                Radio::new(("scheme-radio-button", index))
+                    .selected(checked)
+                    .focus_handle(focus)
+                    .label(label, rgb_hex(theme::TEXT_LABEL), 0.85, 0.35)
+                    .on_select(move |window, cx| {
+                        this.update(cx, |this, cx| this.set_scheme(index, window, cx))
+                            .ok();
+                    }),
             )
             .into_any_element()
     }
@@ -312,8 +271,8 @@ impl AbilityColorsModal {
                     .pt(px(LEGEND_HEIGHT + 8.0))
                     .pb(px(9.0))
                     .px(px(13.0))
-                    .child(self.scheme_radio(0, window, cx))
-                    .child(self.scheme_radio(1, window, cx)),
+                    .child(self.scheme_radio(0, cx))
+                    .child(self.scheme_radio(1, cx)),
             )
             .into_any_element()
     }
@@ -343,14 +302,10 @@ impl AbilityColorsModal {
             )
             .child(swatch(name, value, picker))
             .child(
-                AppButton::new(
-                    (ElementId::from("ability-colors-clear"), name),
-                    ButtonLook::Kind(ButtonKind::AbilityColorsClear),
-                )
-                .label("\u{00d7}")
-                .disabled(value.is_none())
-                .tooltip("Clear to default")
-                .on_click(cx.listener(move |this, _, window, cx| this.clear(key, window, cx))),
+                delete_glyph((ElementId::from("ability-colors-clear"), name))
+                    .disabled(value.is_none())
+                    .tooltip("Clear to default")
+                    .on_click(cx.listener(move |this, _, window, cx| this.clear(key, window, cx))),
             )
             .into_any_element()
     }
@@ -510,18 +465,17 @@ impl Render for AbilityColorsModal {
                     .child(patterns),
             )
             .child(form_actions(
-                0.75,
                 [
                     AppButton::new(
                         "ability-colors-cancel",
-                        ButtonLook::Kind(ButtonKind::LinkButton),
+                        ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
                     )
                     .label("Cancel")
                     .on_click(move |_, _, cx| close(cx))
                     .into_any_element(),
                     AppButton::new(
                         "ability-colors-save",
-                        ButtonLook::Kind(ButtonKind::FormPrimary),
+                        ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)),
                     )
                     .label("Save")
                     .disabled(!dirty)

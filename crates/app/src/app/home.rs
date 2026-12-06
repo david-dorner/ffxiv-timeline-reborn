@@ -24,7 +24,7 @@ use ffxiv_timeline_core::{
 
 use super::{file_ops, state::AppState, wizard::SetupWizard};
 use crate::ui::{
-    buttons::ButtonKind,
+    buttons::{ButtonKind, ButtonSize},
     controls::{AppButton, ButtonLook},
     focus::focus_ring,
     icons::IconName,
@@ -348,7 +348,6 @@ impl HomeScreen {
             )
             .child(
                 AppButton::new(("home-export", index), ButtonLook::Toolbar)
-                    .icon(IconName::Export)
                     .label("Export")
                     .tooltip("Save a copy as a file")
                     .on_click(move |_, window, cx| {
@@ -362,7 +361,6 @@ impl HomeScreen {
             )
             .child(
                 AppButton::new(("home-delete", index), ButtonLook::ToolbarDanger)
-                    .icon(IconName::Trash)
                     .label("Delete")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.begin_delete(index, delete_id.clone(), delete_name.clone(), cx)
@@ -496,25 +494,22 @@ impl HomeScreen {
                     .italic()
                     .child("It is removed from the library for good. This can't be undone."),
             )
-            .child(form_actions(
-                0.75,
-                [
-                    AppButton::new(
-                        "home-delete-cancel",
-                        ButtonLook::Kind(ButtonKind::LinkButton),
-                    )
-                    .label("Cancel")
-                    .on_click(move |_, window, cx| close(window, cx))
-                    .into_any_element(),
-                    AppButton::new(
-                        "home-delete-confirm",
-                        ButtonLook::Kind(ButtonKind::DangerConfirm),
-                    )
-                    .label("Delete")
-                    .on_click(cx.listener(|this, _, _, cx| this.confirm_delete(cx)))
-                    .into_any_element(),
-                ],
-            ))
+            .child(form_actions([
+                AppButton::new(
+                    "home-delete-cancel",
+                    ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
+                )
+                .label("Cancel")
+                .on_click(move |_, window, cx| close(window, cx))
+                .into_any_element(),
+                AppButton::new(
+                    "home-delete-confirm",
+                    ButtonLook::Kind(ButtonKind::DangerConfirm),
+                )
+                .label("Delete")
+                .on_click(cx.listener(|this, _, _, cx| this.confirm_delete(cx)))
+                .into_any_element(),
+            ]))
             .into_any_element()
     }
 }
@@ -593,9 +588,10 @@ impl Render for HomeScreen {
                     .items_center()
                     .gap(theme::rem(1.0))
                     .child(
-                        AppButton::new("home-open-file", ButtonLook::Surface)
-                            .label("Open File\u{2026}")
-                            .width(220.0)
+                        AppButton::new("home-open-file", ButtonLook::Toolbar)
+                            .icon(IconName::Open)
+                            .label("Open")
+                            .tooltip("Open File\u{2026}")
                             .on_click(|_, window, cx| file_ops::open_timeline(window, cx)),
                     )
                     .child(

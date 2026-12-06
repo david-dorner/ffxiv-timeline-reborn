@@ -468,6 +468,16 @@ fn a_prime_is_used_up_by_the_next_cast_it_lists() {
 }
 
 #[test]
+fn a_prime_still_pairs_when_added_after_its_consumer_in_the_same_second() {
+    let r = resolve(&[cast("eukrasian_diagnosis", 10.0), cast("zoe", 10.0)]);
+    assert_eq!(get(&r, "eukrasian_diagnosis").primed_by, ["zoe"]);
+    assert_eq!(
+        get(&r, "zoe").consumed_by,
+        Some(("eukrasian_diagnosis".to_string(), 10.0))
+    );
+}
+
+#[test]
 fn a_prime_that_ran_out_is_not_used() {
     let r = resolve(&[cast("recitation", 0.0), cast("adloquium", 16.0)]);
     assert!(!get(&r, "adloquium").crit);
@@ -561,12 +571,12 @@ fn a_healing_prime_multiplies_only_the_cast_that_uses_it() {
 }
 
 #[test]
-fn at_the_same_second_file_order_decides_whether_a_prime_is_used() {
+fn at_the_same_second_a_prime_is_used_whatever_the_file_order() {
     let r = resolve(&[cast("recitation", 4.0), cast("adloquium", 4.0)]);
     assert!(get(&r, "adloquium").crit);
     let r = resolve(&[cast("adloquium", 4.0), cast("recitation", 4.0)]);
-    assert!(!get(&r, "adloquium").crit);
-    assert_eq!(get(&r, "recitation").consumed_by, None);
+    assert!(get(&r, "adloquium").crit);
+    assert!(get(&r, "recitation").consumed_by.is_some());
 }
 
 #[test]

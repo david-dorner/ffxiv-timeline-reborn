@@ -260,6 +260,8 @@ fn raidwides(list: &[(f64, f64)]) -> (Vec<BossAbilityInstance>, Vec<BossAbilityT
             boss_targetable: true,
             tank_buster: None,
             description: None,
+            alias: None,
+            multi_hit: None,
         });
         instances.push(BossAbilityInstance {
             id: format!("hit{i}"),
@@ -268,6 +270,9 @@ fn raidwides(list: &[(f64, f64)]) -> (Vec<BossAbilityInstance>, Vec<BossAbilityT
             target_slot_ids: vec![],
             no_full_heal_slot_ids: vec![],
             observed_damage: vec![],
+            overrides: Default::default(),
+            label: None,
+            series: None,
         });
     }
     (instances, types)

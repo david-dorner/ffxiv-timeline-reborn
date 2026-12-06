@@ -2,6 +2,7 @@
 //! Nothing here touches the UI or the filesystem.
 
 pub mod barrier_size;
+pub mod boss_ability_name;
 pub mod cast_resolution;
 pub mod charges;
 pub mod conflicts;
@@ -9,6 +10,7 @@ pub mod coverage;
 pub mod damage;
 pub mod effects;
 pub mod evaluate_timeline;
+pub mod hit_series;
 pub mod job_hp;
 pub mod mit_reference;
 pub mod mit_windows;

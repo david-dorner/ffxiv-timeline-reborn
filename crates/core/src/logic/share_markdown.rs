@@ -32,7 +32,13 @@ pub struct ShareRow {
     pub damage_type: String,
     /// Enum value (`TargetPattern::as_str()`): safe, not escaped.
     pub target_pattern: String,
+    /// What each person takes before mitigation (a stack's already split).
     pub base_damage: f64,
+    /// A multi-hit ability's count and interval, or the hit's place in it (`1/3`).
+    pub series_note: Option<String>,
+    /// For a later hit of a multi-hit ability: the row of its first hit. Unless every
+    /// hit is listed, the later hits are left out and their mitigation moves there.
+    pub folds_into: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +64,8 @@ pub struct ShareMit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhaseBoundary {
     pub start_time: f64,
+    /// `"P2"` / `"I1"`: the phase's kind and its number among phases of that kind.
+    pub label: String,
     pub name: String,
 }
 
@@ -222,6 +230,39 @@ pub fn render_share_markdown(input: &ShareInput) -> String {
         }
     }
 
+    // Without `all_hits` a later hit of a multi-hit ability is not listed: whatever
+    // covers it is listed on the first hit instead.
+    // A later hit folds into its first hit only when that row is inside the slice;
+    // otherwise it is listed on its own.
+    let fold_target = |r: &ShareRow| {
+        r.folds_into.filter(|&f| {
+            rows.get(f)
+                .is_some_and(|t| t.effect_time >= slice.from_sec && t.effect_time <= slice.to_sec)
+        })
+    };
+    if !options.all_hits {
+        for (i, r) in rows.iter().enumerate() {
+            let Some(first) = fold_target(r) else {
+                continue;
+            };
+            if covered_hits.remove(&i) {
+                covered_hits.insert(first);
+            }
+            for p in present_by_hit.remove(&i).unwrap_or_default() {
+                let listed = present_by_hit.get(&first).is_some_and(|v| {
+                    v.iter().any(|q| {
+                        q.slot_index == p.slot_index
+                            && q.mit_effect_time == p.mit_effect_time
+                            && q.label == p.label
+                    })
+                });
+                if !listed {
+                    present_by_hit.entry(first).or_default().push(p);
+                }
+            }
+        }
+    }
+
     // ── Body: sliced rows, grouped by phase, empty phase headers dropped ─────────
     let grouped = options.group_by_phase && !phase_boundaries.is_empty();
     let mut body_lines: Vec<String> = Vec::new();
@@ -230,6 +271,9 @@ pub fn render_share_markdown(input: &ShareInput) -> String {
 
     for (i, r) in rows.iter().enumerate() {
         if r.effect_time < slice.from_sec || r.effect_time > slice.to_sec {
+            continue;
+        }
+        if !options.all_hits && fold_target(r).is_some() {
             continue;
         }
 
@@ -261,11 +305,11 @@ pub fn render_share_markdown(input: &ShareInput) -> String {
                 if rendered_count > 0 {
                     body_lines.push(String::new());
                 }
-                let name = phase_boundaries
-                    .get(ordinal - 1)
-                    .map(|b| b.name.clone())
-                    .unwrap_or_else(|| format!("Phase {ordinal}"));
-                body_lines.push(format!("## P{ordinal}: {}", escape_markdown(&name)));
+                let (label, name) = phase_boundaries.get(ordinal - 1).map_or_else(
+                    || (format!("P{ordinal}"), format!("Phase {ordinal}")),
+                    |b| (b.label.clone(), b.name.clone()),
+                );
+                body_lines.push(format!("## {label}: {}", escape_markdown(&name)));
                 body_lines.push(String::new());
                 last_ordinal = Some(ordinal);
             } else if rendered_count > 0 {
@@ -292,10 +336,16 @@ pub fn render_share_markdown(input: &ShareInput) -> String {
             format!(" — {}", fields.join(" · "))
         };
 
+        let series = r
+            .series_note
+            .as_deref()
+            .map(|n| format!(" {n}"))
+            .unwrap_or_default();
         body_lines.push(format!(
-            "`{}` **{}**{}",
+            "`{}` **{}**{}{}",
             seconds_to_timecode(r.effect_time),
             escape_markdown(&r.name),
+            series,
             field_str
         ));
         body_lines.push(mit_line);
@@ -361,6 +411,11 @@ mod tests {
         header_range: true,
         header_roster: false,
         group_by_phase: true,
+        group_mitigation_only: false,
+        hide_tank_busters: false,
+        all_hits: false,
+        show_lead_time: true,
+        alias_display: crate::domain::boss_ability_name::AliasDisplay::Alias,
     };
 
     fn row(effect_time: f64, name: &str) -> ShareRow {
@@ -370,6 +425,8 @@ mod tests {
             damage_type: "magical".to_string(),
             target_pattern: "raidwide".to_string(),
             base_damage: 0.0,
+            series_note: None,
+            folds_into: None,
         }
     }
     fn row_x(effect_time: f64, name: &str, damage_type: &str) -> ShareRow {
@@ -737,10 +794,12 @@ mod tests {
             phase_boundaries: vec![
                 PhaseBoundary {
                     start_time: 0.0,
+                    label: "P1".into(),
                     name: "Opener".into(),
                 },
                 PhaseBoundary {
                     start_time: 120.0,
+                    label: "P2".into(),
                     name: "Nael".into(),
                 },
             ],
@@ -751,6 +810,35 @@ mod tests {
             options,
             ..input()
         })
+    }
+
+    #[test]
+    fn an_intermission_header_carries_its_own_label() {
+        let out = render(ShareInput {
+            phase_boundaries: vec![
+                PhaseBoundary {
+                    start_time: 0.0,
+                    label: "P1".into(),
+                    name: "Opener".into(),
+                },
+                PhaseBoundary {
+                    start_time: 120.0,
+                    label: "I1".into(),
+                    name: "Adds".into(),
+                },
+            ],
+            slice: ShareSlice {
+                from_sec: 0.0,
+                to_sec: 600.0,
+            },
+            slots: vec![slot("s1", "PLD")],
+            rows: vec![row(30.0, "Early"), row(150.0, "Late")],
+            mits: vec![mit15("s1", "Rampart", 30.0), mit15("s1", "Sheltron", 150.0)],
+            options: DEFAULTS,
+            ..input()
+        });
+        assert!(out.contains("## P1: Opener"));
+        assert!(out.contains("## I1: Adds"));
     }
 
     #[test]
@@ -858,14 +946,17 @@ mod tests {
             phase_boundaries: vec![
                 PhaseBoundary {
                     start_time: 0.0,
+                    label: "P1".into(),
                     name: "Opener".into(),
                 },
                 PhaseBoundary {
                     start_time: 60.0,
+                    label: "P2".into(),
                     name: "Nael".into(),
                 },
                 PhaseBoundary {
                     start_time: 270.0,
+                    label: "P3".into(),
                     name: "Golden Bahamut".into(),
                 },
             ],
@@ -930,5 +1021,54 @@ mod tests {
         assert_eq!(format_damage_k(81549.0), "81.5k");
         assert_eq!(format_damage_k(80040.0), "80k");
         assert_eq!(format_damage_k(0.0), "0");
+    }
+
+    // ─── multi-hit abilities ────────────────────────────────────────────────
+
+    fn series_input(all_hits: bool) -> ShareInput {
+        let hit = |t: f64, note: &str, folds_into: Option<usize>| ShareRow {
+            series_note: Some(note.to_string()),
+            folds_into,
+            ..row(t, "Triple")
+        };
+        ShareInput {
+            slots: vec![slot("s1", "PLD")],
+            rows: vec![
+                hit(10.0, if all_hits { "1/3" } else { "x3 / 3s" }, None),
+                hit(13.0, "2/3", Some(0)),
+                hit(16.0, "3/3", Some(0)),
+            ],
+            mits: vec![mit("s1", "Rampart", 14.0, 10.0)],
+            options: ShareOptions {
+                all_hits,
+                ..DEFAULTS
+            },
+            ..input()
+        }
+    }
+
+    #[test]
+    fn a_series_is_one_entry_with_its_count_and_the_mitigation_of_its_later_hits() {
+        let out = render(series_input(false));
+        assert_eq!(
+            out,
+            "**Test Fight**
+
+`0:10` **Triple** x3 / 3s — magical
+→ Rampart (PLD)"
+        );
+    }
+
+    #[test]
+    fn all_hits_lists_each_hit_with_the_mitigation_that_covers_it() {
+        let out = render(series_input(true));
+        // Rampart (14s to 24s) misses the first two hits, which are skipped as uncovered.
+        assert_eq!(
+            out,
+            "**Test Fight**
+
+`0:16` **Triple** 3/3 — magical
+→ Rampart (PLD)"
+        );
     }
 }

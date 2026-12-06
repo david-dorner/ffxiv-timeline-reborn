@@ -130,6 +130,8 @@ fn typed_type() -> BossAbilityType {
         boss_targetable: true,
         tank_buster: None,
         description: Some("test".to_string()),
+        alias: None,
+        multi_hit: None,
     }
 }
 
@@ -148,17 +150,22 @@ fn make_typed_timeline() -> TimelineFile {
             imported_at: "2026-01-01T00:00:00.000Z".to_string(),
             damage_per_player: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
         }],
+        overrides: Default::default(),
+        label: None,
+        series: None,
     }];
     tl.phases = vec![
         Phase {
             id: "phase-1".to_string(),
             start_time: 0.0,
             name: "Phase 1".to_string(),
+            kind: Default::default(),
         },
         Phase {
             id: "phase-2".to_string(),
             start_time: 105.0,
             name: "Adds".to_string(),
+            kind: Default::default(),
         },
     ];
     tl
@@ -180,8 +187,8 @@ fn rejects_an_unknown_future_version() {
 }
 
 #[test]
-fn rejects_every_version_but_the_current_and_the_one_before() {
-    for version in [0, 1, 4, 5] {
+fn rejects_versions_older_than_2_and_newer_than_the_current_one() {
+    for version in [0, 1, 6, 7] {
         let json = json!({"schema_version": version, "kind": "timeline"}).to_string();
         assert!(
             matches!(de_err(&json), TimelineFileError::SchemaVersion { .. }),
@@ -1196,6 +1203,8 @@ fn flagged_timeline() -> TimelineFile {
         boss_targetable: true,
         tank_buster: None,
         description: None,
+        alias: None,
+        multi_hit: None,
     }];
     tl.boss_ability_instances = vec![BossAbilityInstance {
         id: "i1".to_string(),
@@ -1204,6 +1213,9 @@ fn flagged_timeline() -> TimelineFile {
         target_slot_ids: vec![],
         no_full_heal_slot_ids: vec![tl.roster[6].id.clone()],
         observed_damage: vec![],
+        overrides: Default::default(),
+        label: None,
+        series: None,
     }];
     tl
 }
@@ -1344,7 +1356,7 @@ fn serialize_writes_whole_numbers_without_a_fractional_part() {
     assert!(json.contains("\"fight_duration_sec\": 600,"), "{json}");
     assert!(json.contains("\"pre_pull_duration_sec\": 15,"), "{json}");
     assert!(json.contains("\"base_damage\": 220000,"), "{json}");
-    assert!(json.contains("\"schema_version\": 3,"), "{json}");
+    assert!(json.contains("\"schema_version\": 5,"), "{json}");
     assert!(json.contains("\"effect_time\": 12.5,"), "{json}");
     // The timestamps carry milliseconds (`.012Z`), so only a `.0` that ends a number counts.
     assert!(
@@ -1407,6 +1419,7 @@ fn serialize_matches_json_stringify_byte_for_byte() {
         id: "p1".to_string(),
         start_time: 0.0,
         name: "Phase 1".to_string(),
+        kind: Default::default(),
     }];
     tl.freeform_notes = vec![FreeformNote {
         id: "n1".to_string(),
@@ -1417,7 +1430,7 @@ fn serialize_matches_json_stringify_byte_for_byte() {
     // Expected text is the 2-space-indented, insertion-ordered form (`[]` for
     // empty arrays).
     let want = r#"{
-  "schema_version": 3,
+  "schema_version": 5,
   "kind": "timeline",
   "metadata": {
     "name": "Golden",
@@ -1543,7 +1556,7 @@ fn boss_timeline_export_matches_json_stringify_byte_for_byte() {
     let mut tl = make_typed_timeline();
     tl.boss_ability_types[0].description = None;
     let want = r#"{
-  "schema_version": 3,
+  "schema_version": 5,
   "kind": "boss_timeline",
   "boss_name": "Lindwurm",
   "fight_duration_sec": 600,
@@ -1602,6 +1615,9 @@ fn every_optional_field_survives_a_round_trip() {
             imported_at: "2026-01-01T00:00:00.000Z".to_string(),
             damage_per_player: vec![1.5, 2.0],
         }],
+        overrides: Default::default(),
+        label: None,
+        series: None,
     }];
     tl.metadata.pre_pull_duration_sec = Some(10.0);
     tl.mitigation_instances = vec![MitigationInstance {
@@ -1627,11 +1643,13 @@ fn every_optional_field_survives_a_round_trip() {
             id: "p1".to_string(),
             start_time: 0.0,
             name: "A".to_string(),
+            kind: Default::default(),
         },
         Phase {
             id: "p2".to_string(),
             start_time: 100.0,
             name: "B".to_string(),
+            kind: Default::default(),
         },
     ];
     tl.freeform_notes = vec![
@@ -1719,19 +1737,19 @@ fn error_messages_have_the_expected_text() {
     };
     assert_eq!(
         e.to_string(),
-        "Unsupported timeline schema version: 99. This app reads version 3."
+        "Unsupported timeline schema version: 99. This app reads version 5."
     );
     let none = TimelineFileError::SchemaVersion { file_version: None };
     assert_eq!(
         none.to_string(),
-        "Unsupported timeline schema version: undefined. This app reads version 3."
+        "Unsupported timeline schema version: undefined. This app reads version 5."
     );
     let s = TimelineFileError::SchemaVersion {
         file_version: Some(json!("2")),
     };
     assert_eq!(
         s.to_string(),
-        "Unsupported timeline schema version: 2. This app reads version 3."
+        "Unsupported timeline schema version: 2. This app reads version 5."
     );
     let n = TimelineFileError::SchemaVersion {
         file_version: Some(Value::Null),
@@ -1767,8 +1785,10 @@ fn error_messages_have_the_expected_text() {
 }
 
 #[test]
-fn schema_version_accepts_any_json_spelling_of_2_or_3() {
-    for spelling in ["2", "2.0", "2e0", "20e-1", "3", "3.0", "3e0", "30e-1"] {
+fn schema_version_accepts_any_json_spelling_of_2_3_or_4() {
+    for spelling in [
+        "2", "2.0", "2e0", "20e-1", "3", "3.0", "3e0", "30e-1", "4", "4.0", "4e0", "40e-1",
+    ] {
         let json = format!("{{\"schema_version\": {spelling}, \"kind\": \"timeline\"}}");
         // Passes both gates, then fails field validation on the missing arrays.
         assert!(
@@ -1776,7 +1796,7 @@ fn schema_version_accepts_any_json_spelling_of_2_or_3() {
             "{spelling}"
         );
     }
-    for text in [r#""2""#, r#""3""#] {
+    for text in [r#""2""#, r#""3""#, r#""4""#] {
         assert!(matches!(
             de_err(&format!(
                 "{{\"schema_version\": {text}, \"kind\": \"timeline\"}}"
@@ -1893,6 +1913,24 @@ fn validation_error_texts_have_the_expected_reasons() {
         why,
         "duplicates $.boss_ability_types[0].name (case-insensitive)"
     );
+}
+
+#[test]
+fn the_same_name_is_allowed_across_kinds_but_not_within_one() {
+    let mut buster = tank_buster_type("targeted", json!({}));
+    buster["id"] = json!("b");
+    buster["name"] = json!("X");
+    let plain = boss_type("a", "X");
+    let across = tl_json(|v| v["boss_ability_types"] = json!([plain.clone(), buster.clone()]));
+    assert!(de(&across).is_ok());
+
+    let mut other = buster.clone();
+    other["id"] = json!("c");
+    other["name"] = json!("x");
+    let (path, _) = validation(de_err(&tl_json(|v| {
+        v["boss_ability_types"] = json!([plain, buster, other]);
+    })));
+    assert_eq!(path, "$.boss_ability_types[2].name");
 }
 
 #[test]
@@ -2050,7 +2088,7 @@ fn hp_zero_is_kept_and_unset_slots_ignore_hp_but_still_validate_it() {
 #[test]
 fn new_timeline_has_the_default_values() {
     let tl = new_timeline("My Plan");
-    assert_eq!(tl.schema_version, 3);
+    assert_eq!(tl.schema_version, 5);
     assert_eq!(tl.kind, "timeline");
     assert_eq!(tl.metadata.name, "My Plan");
     assert_eq!(tl.metadata.boss_name, "Boss Name");
@@ -2293,7 +2331,7 @@ fn strength_on_a_non_tank_slot_is_dropped_without_error() {
 }
 
 #[test]
-fn strength_on_a_version_2_file_loads_and_is_written_as_version_3() {
+fn strength_on_a_version_2_file_loads_and_is_written_as_version_5() {
     let (tl, summary) = de_summary(&v2_file(|v| {
         let id = v["roster"][0]["id"].clone();
         v["roster"][0] = json!({"id": id, "job": "PLD", "hp": 300_000, "hp_manual": true});
@@ -2326,7 +2364,7 @@ fn a_file_with_a_strength_keeps_its_other_slots_byte_for_byte() {
     assert_eq!(serialize(&back), json);
 }
 
-// ─── Schema version 3 ───────────────────────────────────────────────────────
+// ─── Schema versions 3 and 4 ────────────────────────────────────────────────
 
 const PLAIN_V2: &str = include_str!("../../../tests/fixtures/plain_timeline_v2.fftl");
 
@@ -2344,18 +2382,18 @@ fn v2_file(f: impl FnOnce(&mut Value)) -> String {
 #[test]
 fn a_current_version_file_loads_with_an_empty_summary() {
     let (tl, summary) = de_summary(&serialize(&new_timeline("x")));
-    assert_eq!(tl.schema_version, 3);
+    assert_eq!(tl.schema_version, 5);
     assert_eq!(summary, UpgradeSummary::default());
     assert!(!summary.upgraded());
 }
 
 #[test]
-fn a_version_2_file_loads_as_version_3_and_is_written_as_3() {
+fn a_version_2_file_loads_as_version_5_and_is_written_as_5() {
     let (tl, summary) = de_summary(&v2_file(|_| {}));
-    assert_eq!(tl.schema_version, 3);
+    assert_eq!(tl.schema_version, 5);
     assert_eq!(summary.from_version, 2);
     assert!(summary.upgraded());
-    assert!(serialize(&tl).contains("\"schema_version\": 3,"));
+    assert!(serialize(&tl).contains("\"schema_version\": 5,"));
 }
 
 #[test]
@@ -2367,7 +2405,7 @@ fn deserialize_is_deserialize_with_summary_without_the_summary() {
 }
 
 #[test]
-fn an_older_plain_file_loads_and_reserializes_as_the_same_file_at_version_3() {
+fn an_older_plain_file_loads_and_reserializes_as_the_same_file_at_version_5() {
     let (tl, summary) = de_summary(PLAIN_V2);
     assert_eq!(
         summary,
@@ -2381,10 +2419,77 @@ fn an_older_plain_file_loads_and_reserializes_as_the_same_file_at_version_3() {
         // Windows checkouts may store the fixture with CRLF line endings.
         PLAIN_V2.replace("\r\n", "\n").replacen(
             "\"schema_version\": 2,",
-            "\"schema_version\": 3,",
+            "\"schema_version\": 5,",
             1
         )
     );
+}
+
+const PLAIN_V3: &str = include_str!("../../../tests/fixtures/plain_timeline.fftl");
+
+#[test]
+fn a_version_3_file_loads_and_reserializes_with_only_its_version_changed() {
+    let (tl, summary) = de_summary(PLAIN_V3);
+    assert_eq!(
+        summary,
+        UpgradeSummary {
+            from_version: 3,
+            ..UpgradeSummary::default()
+        }
+    );
+    assert!(summary.upgraded());
+    assert_eq!(tl.schema_version, 5);
+    let out = serialize(&tl);
+    assert_eq!(
+        out,
+        // Windows checkouts may store the fixture with CRLF line endings.
+        PLAIN_V3.replace("\r\n", "\n").replacen(
+            "\"schema_version\": 3,",
+            "\"schema_version\": 5,",
+            1
+        )
+    );
+    // Reading the saved file back is a no-op upgrade and writes the same bytes.
+    let (again, second) = de_summary(&out);
+    assert_eq!(second, UpgradeSummary::default());
+    assert_eq!(again, tl);
+    assert_eq!(serialize(&again), out);
+}
+
+#[test]
+fn a_version_4_file_with_every_new_field_round_trips() {
+    let mut tl = make_typed_timeline();
+    tl.boss_ability_types[0].alias = Some("DS".to_string());
+    tl.boss_ability_types[0].multi_hit = Some(MultiHit {
+        hits: 3,
+        hit_spacing_sec: 2.0,
+    });
+    tl.boss_ability_instances[0].overrides = BossInstanceOverrides {
+        base_damage: Some(5000.0),
+        damage_type: Some(DamageType::Magical),
+        target_pattern: Some(TargetPattern::Stack),
+        boss_targetable: Some(false),
+        all_tanks: None,
+    };
+    tl.phases[1].kind = PhaseKind::Intermission;
+    let out = serialize(&tl);
+    assert!(out.starts_with("{\n  \"schema_version\": 5,"), "{out}");
+    let (back, summary) = de_summary(&out);
+    assert_eq!(summary, UpgradeSummary::default());
+    assert_eq!(back, tl);
+    assert_eq!(serialize(&back), out);
+}
+
+#[test]
+fn a_version_3_boss_timeline_loads_as_version_5() {
+    let json = boss_file(|v| {
+        v["schema_version"] = json!(3);
+        v["boss_ability_types"] = json!([boss_type("t1", "Hit")]);
+        v["boss_ability_instances"] = json!([full_boss_inst("i1", "t1", 12.5)]);
+    });
+    let boss = deserialize_boss_timeline(&json).expect("loads");
+    assert_eq!(boss.schema_version, 5);
+    assert_eq!(boss.boss_ability_instances[0].effect_time, 12.5);
 }
 
 #[test]
@@ -2395,7 +2500,7 @@ fn a_version_2_boss_timeline_loads_unchanged() {
         v["boss_ability_instances"] = json!([full_boss_inst("i1", "t1", 12.5)]);
     });
     let boss = deserialize_boss_timeline(&json).expect("loads");
-    assert_eq!(boss.schema_version, 3);
+    assert_eq!(boss.schema_version, 5);
     assert_eq!(boss.boss_name, "Lindwurm");
     assert_eq!(boss.boss_ability_instances[0].effect_time, 12.5);
     let boss3 = deserialize_boss_timeline(&boss_file(|v| {
@@ -2408,7 +2513,7 @@ fn a_version_2_boss_timeline_loads_unchanged() {
 
 #[test]
 fn boss_timelines_of_other_versions_are_rejected() {
-    for version in [0, 1, 4] {
+    for version in [0, 1, 6] {
         let json = boss_file(|v| v["schema_version"] = json!(version));
         assert!(
             matches!(boss_de_err(&json), TimelineFileError::SchemaVersion { .. }),
@@ -2656,4 +2761,378 @@ fn first_draw_is_kept_on_any_slot_and_left_to_the_engine_to_ignore() {
     assert_eq!(de_ok(&json).roster[0].first_draw, Some(FirstDraw::Umbral));
     let unset = slot_with("first_draw", json!("umbral"));
     assert_eq!(de_ok(&unset).roster[0].first_draw, Some(FirstDraw::Umbral));
+}
+
+// ─── alias, multi_hit, overrides, phase kind ───────────────────────────────
+
+fn load_with_types_and_insts(types: Value, insts: Value) -> R<TimelineFile> {
+    de(&tl_json(|v| {
+        v["boss_ability_types"] = types;
+        v["boss_ability_instances"] = insts;
+    }))
+}
+
+#[test]
+fn files_without_the_new_keys_load_with_defaults_and_write_none_of_them() {
+    let tl = load_with_types_and_insts(
+        json!([boss_type("t", "T")]),
+        json!([full_boss_inst("i", "t", 1.0)]),
+    )
+    .expect("valid");
+    assert_eq!(tl.boss_ability_types[0].alias, None);
+    assert_eq!(tl.boss_ability_types[0].multi_hit, None);
+    assert!(tl.boss_ability_instances[0].overrides.is_empty());
+    let out = serialize(&tl);
+    for key in [
+        "alias",
+        "multi_hit",
+        "overrides",
+        "\"kind\": \"intermission\"",
+    ] {
+        assert!(!out.contains(key), "{key} should not be written");
+    }
+}
+
+#[test]
+fn alias_and_multi_hit_round_trip() {
+    let mut tl = make_typed_timeline();
+    tl.boss_ability_types[0].alias = Some("DS".to_string());
+    tl.boss_ability_types[0].multi_hit = Some(MultiHit {
+        hits: 3,
+        hit_spacing_sec: 4.0,
+    });
+    let out = serialize(&tl);
+    assert!(out.contains("\"alias\": \"DS\""));
+    assert!(out.contains("\"multi_hit\""));
+    assert_eq!(de_ok(&out), tl);
+}
+
+#[test]
+fn a_blank_alias_and_a_one_hit_multi_hit_load_as_absent() {
+    let mut t = boss_type("t", "T");
+    t["alias"] = json!("   ");
+    t["multi_hit"] = json!({ "hits": 1 });
+    let tl = load_with_types_and_insts(json!([t]), json!([])).expect("valid");
+    assert_eq!(tl.boss_ability_types[0].alias, None);
+    assert_eq!(tl.boss_ability_types[0].multi_hit, None);
+}
+
+#[test]
+fn rejects_multi_hit_on_a_buster_and_out_of_range_values() {
+    let mut buster = tank_buster_type("targeted", json!({}));
+    buster["multi_hit"] = json!({ "hits": 2 });
+    let (path, _) =
+        validation(load_with_types_and_insts(json!([buster]), json!([])).expect_err("rejected"));
+    assert_eq!(path, "$.boss_ability_types[0].multi_hit");
+
+    for (key, value) in [("hits", json!(9)), ("hit_spacing_sec", json!(0))] {
+        let mut t = boss_type("t", "T");
+        t["multi_hit"] = json!({ key: value });
+        let (path, _) =
+            validation(load_with_types_and_insts(json!([t]), json!([])).expect_err("rejected"));
+        assert_eq!(path, format!("$.boss_ability_types[0].multi_hit.{key}"));
+    }
+}
+
+#[test]
+fn instance_overrides_round_trip_with_only_the_set_keys() {
+    let mut tl = make_typed_timeline();
+    tl.boss_ability_instances[0].overrides = BossInstanceOverrides {
+        base_damage: Some(5000.0),
+        damage_type: Some(DamageType::Magical),
+        target_pattern: Some(TargetPattern::Stack),
+        boss_targetable: Some(false),
+        all_tanks: None,
+    };
+    let out = serialize(&tl);
+    assert!(out.contains("\"overrides\""));
+    assert!(!out.contains("all_tanks"));
+    assert_eq!(de_ok(&out), tl);
+}
+
+#[test]
+fn rejects_overrides_that_do_not_fit_the_type() {
+    let mut raidwide_on_buster = full_boss_inst("i", "b", 1.0);
+    raidwide_on_buster["overrides"] = json!({ "target_pattern": "raidwide" });
+    let (path, _) = validation(
+        load_with_types_and_insts(
+            json!([tank_buster_type("targeted", json!({})).with_id("b")]),
+            json!([raidwide_on_buster]),
+        )
+        .expect_err("rejected"),
+    );
+    assert_eq!(path, "$.boss_ability_instances[0].overrides.target_pattern");
+
+    let mut all_tanks_on_plain = full_boss_inst("i", "t", 1.0);
+    all_tanks_on_plain["overrides"] = json!({ "all_tanks": true });
+    let (path, _) = validation(
+        load_with_types_and_insts(json!([boss_type("t", "T")]), json!([all_tanks_on_plain]))
+            .expect_err("rejected"),
+    );
+    assert_eq!(path, "$.boss_ability_instances[0].overrides.all_tanks");
+
+    let mut bad = full_boss_inst("i", "t", 1.0);
+    bad["overrides"] = json!({ "damage_type": "nope" });
+    assert!(is_validation(load_with_types_and_insts(
+        json!([boss_type("t", "T")]),
+        json!([bad])
+    )));
+}
+
+trait WithId {
+    fn with_id(self, id: &str) -> Value;
+}
+
+impl WithId for Value {
+    fn with_id(mut self, id: &str) -> Value {
+        self["id"] = json!(id);
+        self
+    }
+}
+
+#[test]
+fn an_intermission_round_trips_and_plain_phases_write_no_kind() {
+    let mut tl = make_typed_timeline();
+    tl.phases[1].kind = PhaseKind::Intermission;
+    tl.phases[1].name = "Intermission 1".to_string();
+    let out = serialize(&tl);
+    assert_eq!(out.matches("\"kind\": \"intermission\"").count(), 1);
+    assert_eq!(de_ok(&out), tl);
+}
+
+#[test]
+fn rejects_an_intermission_first_and_an_unknown_kind() {
+    let mut first = phase_json_v("p1", 0.0, "Phase 1");
+    first["kind"] = json!("intermission");
+    let (path, _) = validation(de_err(&tl_json(|v| v["phases"] = json!([first]))));
+    assert_eq!(path, "$.phases[0].kind");
+
+    let mut second = phase_json_v("p2", 10.0, "Phase 2");
+    second["kind"] = json!("burst");
+    let (path, _) = validation(de_err(&tl_json(|v| {
+        v["phases"] = json!([phase_json_v("p1", 0.0, "Phase 1"), second]);
+    })));
+    assert_eq!(path, "$.phases[1].kind");
+}
+
+#[test]
+fn blank_phase_names_fall_back_per_kind() {
+    let mut inter = phase_json_v("p2", 10.0, " ");
+    inter["kind"] = json!("intermission");
+    let tl = de_ok(&tl_json(|v| {
+        v["phases"] = json!([
+            phase_json_v("p1", 0.0, ""),
+            inter,
+            phase_json_v("p3", 20.0, "")
+        ]);
+    }));
+    let names: Vec<&str> = tl.phases.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Phase 1", "Intermission 1", "Phase 2"]);
+}
+
+#[test]
+fn the_boss_timeline_file_carries_the_new_data() {
+    let mut tl = make_typed_timeline();
+    tl.boss_ability_types[0].alias = Some("DS".to_string());
+    tl.boss_ability_types[0].multi_hit = Some(MultiHit {
+        hits: 2,
+        hit_spacing_sec: 3.0,
+    });
+    tl.boss_ability_instances[0].overrides = BossInstanceOverrides {
+        base_damage: Some(1.0),
+        ..Default::default()
+    };
+    tl.phases[1].kind = PhaseKind::Intermission;
+    let back = deserialize_boss_timeline(&serialize_boss_timeline(&tl)).expect("loads");
+    assert_eq!(back.boss_ability_types, tl.boss_ability_types);
+    assert_eq!(
+        back.boss_ability_instances[0].overrides,
+        tl.boss_ability_instances[0].overrides
+    );
+    assert_eq!(back.phases, tl.phases);
+}
+
+// ─── multi-hit placements (version 5) ───────────────────────────────────────
+
+fn series_timeline() -> TimelineFile {
+    let mut tl = make_typed_timeline();
+    let inst = &mut tl.boss_ability_instances[0];
+    inst.label = Some("Flurry".to_string());
+    inst.series = Some(HitSeries {
+        hit_spacing_sec: 3.0,
+        hits: vec![
+            SeriesHit {
+                id: "inst-1".to_string(),
+                no_full_heal_slot_ids: vec!["slot-a".to_string()],
+                ..SeriesHit::default()
+            },
+            SeriesHit {
+                id: "hit-2".to_string(),
+                offset_sec: Some(5.0),
+                label: Some("Second".to_string()),
+                overrides: BossInstanceOverrides {
+                    base_damage: Some(9000.0),
+                    damage_type: Some(DamageType::Magical),
+                    ..Default::default()
+                },
+                no_full_heal_slot_ids: vec!["slot-b".to_string()],
+                target_slot_ids: Some(vec!["slot-b".to_string()]),
+            },
+            SeriesHit {
+                id: "hit-3".to_string(),
+                ..SeriesHit::default()
+            },
+        ],
+    });
+    tl
+}
+
+fn series_json_value() -> Value {
+    serde_json::from_str(&serialize(&series_timeline())).expect("json")
+}
+
+#[test]
+fn a_multi_hit_placement_round_trips() {
+    let tl = series_timeline();
+    let out = serialize(&tl);
+    let (back, summary) = de_summary(&out);
+    assert_eq!(summary, UpgradeSummary::default());
+    assert_eq!(back, tl);
+    assert_eq!(serialize(&back), out);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let inst = &v["boss_ability_instances"][0];
+    assert_eq!(inst["label"], "Flurry");
+    assert_eq!(inst["series"]["hit_spacing_sec"], 3);
+    assert_eq!(inst["series"]["hits"][1]["offset_sec"], 5);
+    assert_eq!(inst["series"]["hits"][1]["overrides"]["base_damage"], 9000);
+    assert!(inst["series"]["hits"][2].get("offset_sec").is_none());
+    assert_eq!(
+        inst["series"]["hits"][1]["target_slot_ids"],
+        json!(["slot-b"])
+    );
+    assert!(inst["series"]["hits"][2].get("target_slot_ids").is_none());
+}
+
+#[test]
+fn a_series_hit_id_repeating_another_placement_or_hit_is_rejected() {
+    let mut v = series_json_value();
+    let other = v["boss_ability_instances"][0].clone();
+    // Hit 2 of the series reuses the id of a second placement.
+    let mut b = other.clone();
+    b["id"] = json!("hit-2");
+    b.as_object_mut().unwrap().remove("series");
+    v["boss_ability_instances"].as_array_mut().unwrap().push(b);
+    assert!(deserialize_with_summary(&v.to_string(), &empty_defaults()).is_err());
+    // Two series sharing a hit id.
+    let mut v = series_json_value();
+    let mut c = v["boss_ability_instances"][0].clone();
+    c["id"] = json!("inst-other");
+    c["series"]["hits"][0]["id"] = json!("inst-other");
+    v["boss_ability_instances"].as_array_mut().unwrap().push(c);
+    assert!(deserialize_with_summary(&v.to_string(), &empty_defaults()).is_err());
+}
+
+#[test]
+fn a_version_4_file_keeps_its_separate_placements() {
+    let json = tl_json(|v| {
+        v["schema_version"] = json!(4);
+        v["boss_ability_types"] = json!([boss_type("t1", "Hit")]);
+        v["boss_ability_instances"] = json!([
+            full_boss_inst("a", "t1", 10.0),
+            full_boss_inst("b", "t1", 13.0),
+            full_boss_inst("c", "t1", 16.0),
+        ]);
+    });
+    let (tl, summary) = de_summary(&json);
+    assert_eq!(summary.from_version, 4);
+    assert_eq!(tl.schema_version, 5);
+    assert_eq!(tl.boss_ability_instances.len(), 3);
+    assert!(tl
+        .boss_ability_instances
+        .iter()
+        .all(|i| i.series.is_none() && i.label.is_none()));
+}
+
+#[test]
+fn a_placement_list_of_no_full_heal_slots_moves_onto_its_first_hit() {
+    let mut v = series_json_value();
+    v["boss_ability_instances"][0]["no_full_heal_slot_ids"] = json!(["slot-c", "slot-a"]);
+    let tl = de_ok(&v.to_string());
+    let inst = &tl.boss_ability_instances[0];
+    assert!(inst.no_full_heal_slot_ids.is_empty());
+    assert_eq!(
+        inst.series.as_ref().unwrap().hits[0].no_full_heal_slot_ids,
+        ["slot-a", "slot-c"]
+    );
+}
+
+#[test]
+fn rejects_malformed_series_with_the_right_path() {
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(Edit, &str)> = vec![
+        (
+            Box::new(|v| v["series"]["hits"] = json!([v["series"]["hits"][0].clone()])),
+            "$.boss_ability_instances[0].series.hits",
+        ),
+        (
+            Box::new(|v| v["series"]["hits"][0]["id"] = json!("other")),
+            "$.boss_ability_instances[0].series.hits[0].id",
+        ),
+        (
+            Box::new(|v| v["series"]["hits"][2]["id"] = json!("hit-2")),
+            "$.boss_ability_instances[0].series.hits[2].id",
+        ),
+        (
+            Box::new(|v| v["series"]["hits"][0]["offset_sec"] = json!(1)),
+            "$.boss_ability_instances[0].series.hits[0].offset_sec",
+        ),
+        (
+            Box::new(|v| v["series"]["hits"][1]["offset_sec"] = json!(-1)),
+            "$.boss_ability_instances[0].series.hits[1].offset_sec",
+        ),
+        (
+            Box::new(|v| v["series"]["hit_spacing_sec"] = json!(0.5)),
+            "$.boss_ability_instances[0].series.hit_spacing_sec",
+        ),
+        (
+            Box::new(|v| v["series"]["hits"][1]["overrides"]["all_tanks"] = json!(true)),
+            "$.boss_ability_instances[0].series.hits[1].overrides.all_tanks",
+        ),
+        (
+            Box::new(|v| v["series"]["hits"][2]["target_slot_ids"] = json!("slot-a")),
+            "$.boss_ability_instances[0].series.hits[2].target_slot_ids",
+        ),
+    ];
+    for (edit, path) in cases {
+        let mut v = series_json_value();
+        edit(&mut v["boss_ability_instances"][0]);
+        let (got, _) = validation(de_err(&v.to_string()));
+        assert_eq!(got, path);
+    }
+}
+
+#[test]
+fn loading_drops_the_hits_past_the_fight_end() {
+    let mut v = series_json_value();
+    v["metadata"]["fight_duration_sec"] = json!(125);
+    let tl = de_ok(&v.to_string());
+    let hits = &tl.boss_ability_instances[0].series.as_ref().unwrap().hits;
+    let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(ids, ["inst-1", "hit-2"]);
+}
+
+#[test]
+fn a_boss_timeline_export_keeps_the_series_without_roster_fields() {
+    let out = serialize_boss_timeline(&series_timeline());
+    let boss = deserialize_boss_timeline(&out).expect("loads");
+    let inst = &boss.boss_ability_instances[0];
+    let series = inst.series.as_ref().unwrap();
+    assert_eq!(series.hits.len(), 3);
+    assert_eq!(series.hits[1].label.as_deref(), Some("Second"));
+    assert_eq!(series.hits[1].offset_sec, Some(5.0));
+    assert!(series
+        .hits
+        .iter()
+        .all(|h| h.no_full_heal_slot_ids.is_empty() && h.target_slot_ids.is_none()));
+    assert_eq!(inst.label.as_deref(), Some("Flurry"));
 }

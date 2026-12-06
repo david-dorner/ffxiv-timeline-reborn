@@ -129,6 +129,8 @@ pub fn hit_damage(mits: &[MitigationInstance], roster: &Roster, t: f64) -> Playe
         boss_targetable: true,
         tank_buster: None,
         description: None,
+        alias: None,
+        multi_hit: None,
     };
     let hit = BossAbilityInstance {
         id: "hit".to_string(),
@@ -137,6 +139,9 @@ pub fn hit_damage(mits: &[MitigationInstance], roster: &Roster, t: f64) -> Playe
         target_slot_ids: vec![],
         no_full_heal_slot_ids: vec![],
         observed_damage: vec![],
+        overrides: Default::default(),
+        label: None,
+        series: None,
     };
     let mut map = compute_damage_timeline(&[hit], &[boss_type], mits, &lookup, roster, None);
     map.remove("hit").expect("the hit has a result")

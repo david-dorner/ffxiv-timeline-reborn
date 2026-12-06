@@ -10,6 +10,7 @@ use crate::logic::number_format::to_locale_string;
 use serde::de::{self, Deserializer};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 // ─── Numeric helper ─────────────────────────────────────────────────────────
 
@@ -365,14 +366,52 @@ pub struct BossAbilityType {
     /// Whether the boss is targetable during this ability. When false, every mit
     /// with `affects: boss_debuff` is excluded from the per-hit % mit walk -- the
     /// debuff can't land on an untargetable boss. Defaults to true on new types.
-    /// Per-type (not per-instance): if the same ability fires in two states, the
-    /// user creates a second type rather than overriding per-instance.
+    /// A single placement can differ via [`BossInstanceOverrides::boss_targetable`].
     pub boss_targetable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Present => the ability is a tank buster (see [`TankBuster`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tank_buster: Option<TankBuster>,
+    /// Short name shown in place of (or next to) the official one. Not unique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Hits one placement of a regular (non tank buster) ability adds. A tank buster
+    /// keeps its hit series in [`TankBuster`] instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_hit: Option<MultiHit>,
+}
+
+/// A placement that is several hits in a row: `hits` hits, `hit_spacing_sec` apart.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MultiHit {
+    /// Hits one placement adds, `1..=MAX_TANK_BUSTER_HITS`.
+    pub hits: u8,
+    /// Whole seconds between two hits of one placement.
+    pub hit_spacing_sec: f64,
+}
+
+impl MultiHit {
+    /// `hits` and `hit_spacing_sec` pulled into their allowed ranges.
+    pub fn clamped(self) -> MultiHit {
+        let (hits, hit_spacing_sec) = clamp_hit_series(self.hits, self.hit_spacing_sec);
+        MultiHit {
+            hits,
+            hit_spacing_sec,
+        }
+    }
+}
+
+/// Pulls a hit count and spacing into the ranges every hit series shares.
+fn clamp_hit_series(hits: u8, hit_spacing_sec: f64) -> (u8, f64) {
+    let spacing = if hit_spacing_sec.is_finite() {
+        hit_spacing_sec
+            .round()
+            .clamp(MIN_HIT_SPACING_SEC, MAX_HIT_SPACING_SEC)
+    } else {
+        DEFAULT_HIT_SPACING_SEC
+    };
+    (hits.clamp(1, MAX_TANK_BUSTER_HITS), spacing)
 }
 
 /// What marks a boss ability as a tank buster: it lands on tanks only, and a
@@ -398,16 +437,11 @@ impl TankBuster {
 
     /// `hits` and `hit_spacing_sec` pulled into their allowed ranges.
     pub fn clamped(self) -> TankBuster {
+        let (hits, hit_spacing_sec) = clamp_hit_series(self.hits, self.hit_spacing_sec);
         TankBuster {
             all_tanks: self.all_tanks,
-            hits: self.hits.clamp(1, MAX_TANK_BUSTER_HITS),
-            hit_spacing_sec: if self.hit_spacing_sec.is_finite() {
-                self.hit_spacing_sec
-                    .round()
-                    .clamp(MIN_HIT_SPACING_SEC, MAX_HIT_SPACING_SEC)
-            } else {
-                DEFAULT_HIT_SPACING_SEC
-            },
+            hits,
+            hit_spacing_sec,
         }
     }
 }
@@ -446,6 +480,75 @@ pub struct BossAbilityInstance {
     /// stale id is inert (it never matches a slot).
     pub no_full_heal_slot_ids: Vec<String>,
     pub observed_damage: Vec<ObservedDamageEntry>,
+    /// Per-placement differences from the type; empty = the type's own values.
+    #[serde(default, skip_serializing_if = "BossInstanceOverrides::is_empty")]
+    pub overrides: BossInstanceOverrides,
+    /// Short name of this placement, shown instead of the ability's name or alias.
+    /// On a multi-hit placement it names every hit that has no label of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Present => one placement of several hits (see [`HitSeries`]). The fields above
+    /// apply to every hit, except `no_full_heal_slot_ids`, which each hit keeps itself
+    /// (the placement's own list stays empty), and `target_slot_ids`, which a hit may
+    /// replace with its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<HitSeries>,
+}
+
+/// The hits of a multi-hit placement, the first one included. Hit `i` lands
+/// `offset_sec` (or `i * hit_spacing_sec`) after the placement's effect time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HitSeries {
+    /// Whole seconds between two hits that have no offset of their own.
+    pub hit_spacing_sec: f64,
+    /// `2..=MAX_TANK_BUSTER_HITS` hits in order. The first hit's id is the
+    /// placement's own id and it never has an offset.
+    pub hits: Vec<SeriesHit>,
+}
+
+/// One hit of a [`HitSeries`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeriesHit {
+    /// Id of the hit: what damage results, coverage overrides and conflicts refer to.
+    pub id: String,
+    /// Seconds after the placement's effect time; `None` = index x spacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_sec: Option<f64>,
+    /// Short name of this hit; `None` = the placement's label, alias or name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Values this hit takes instead of the placement's (which win over the type's).
+    #[serde(default, skip_serializing_if = "BossInstanceOverrides::is_empty")]
+    pub overrides: BossInstanceOverrides,
+    /// Slots not topped to full HP before this hit (see
+    /// [`BossAbilityInstance::no_full_heal_slot_ids`]).
+    pub no_full_heal_slot_ids: Vec<String>,
+    /// Slots this hit lands on instead of the placement's `target_slot_ids`;
+    /// `None` = the placement's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_slot_ids: Option<Vec<String>>,
+}
+
+/// Values one placement takes instead of its type's. `None` = follow the type.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BossInstanceOverrides {
+    pub base_damage: Option<f64>,
+    pub damage_type: Option<DamageType>,
+    pub target_pattern: Option<TargetPattern>,
+    pub boss_targetable: Option<bool>,
+    /// Hits every tank; only meaningful on a tank buster.
+    pub all_tanks: Option<bool>,
+}
+
+impl BossInstanceOverrides {
+    /// True when no field is overridden.
+    pub const fn is_empty(&self) -> bool {
+        self.base_damage.is_none()
+            && self.damage_type.is_none()
+            && self.target_pattern.is_none()
+            && self.boss_targetable.is_none()
+            && self.all_tanks.is_none()
+    }
 }
 
 // ─── Mitigations ────────────────────────────────────────────────────────────
@@ -1680,8 +1783,27 @@ pub struct Phase {
     pub id: String,
     /// seconds from pull; structurally 0 for the first phase
     pub start_time: f64,
-    /// user-given; defaults to "Phase {N}" at creation
+    /// user-given; defaults to "Phase {N}" / "Intermission {N}" at creation
     pub name: String,
+    /// The first phase is always a [`PhaseKind::Phase`].
+    #[serde(default, skip_serializing_if = "PhaseKind::is_phase")]
+    pub kind: PhaseKind,
+}
+
+/// What a [`Phase`] segment is. Phases and intermissions are counted separately
+/// when labelled (P1, P2, I1, P3, ...).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseKind {
+    #[default]
+    Phase,
+    Intermission,
+}
+
+impl PhaseKind {
+    pub const fn is_phase(&self) -> bool {
+        matches!(self, PhaseKind::Phase)
+    }
 }
 
 // ─── Freeform Notes ─────────────────────────────────────────────────────────
@@ -1698,7 +1820,7 @@ pub struct FreeformNote {
 
 // ─── Timeline File ──────────────────────────────────────────────────────────
 
-pub const TIMELINE_SCHEMA_VERSION: u32 = 3;
+pub const TIMELINE_SCHEMA_VERSION: u32 = 5;
 
 /// 10:00 default fight length
 pub const DEFAULT_FIGHT_DURATION_SEC: f64 = 600.0;
@@ -1796,25 +1918,63 @@ pub fn derive_role(job: JobOrUnset) -> Role {
     }
 }
 
-/// A boss ability instance's effective damage/pattern (see [`resolve_boss_ability`]).
+/// A boss ability instance's effective values (see [`resolve_boss_ability`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedBossAbility {
     pub damage: f64,
     pub target_pattern: TargetPattern,
     pub damage_type: DamageType,
+    pub boss_targetable: bool,
+    /// Hits every tank; false for anything but a tank buster.
+    pub all_tanks: bool,
 }
 
-/// Resolve a boss ability instance's effective damage/pattern. Type-level edits
-/// propagate to every instance -- there are no per-instance overrides.
+/// Resolve a boss ability instance's effective values: the type's, except where the
+/// instance overrides them. Type-level edits still reach every field that is not
+/// overridden.
 pub fn resolve_boss_ability(
-    _instance: &BossAbilityInstance,
+    instance: &BossAbilityInstance,
     ty: &BossAbilityType,
 ) -> ResolvedBossAbility {
+    let effective = effective_type(instance, ty);
     ResolvedBossAbility {
-        damage: ty.base_damage,
-        target_pattern: ty.target_pattern,
-        damage_type: ty.damage_type,
+        damage: effective.base_damage,
+        target_pattern: effective.target_pattern,
+        damage_type: effective.damage_type,
+        boss_targetable: effective.boss_targetable,
+        all_tanks: effective.tank_buster.is_some_and(|tb| tb.all_tanks),
     }
+}
+
+/// The type with the instance's overrides applied; borrowed when there are none.
+/// A raidwide pattern is never applied to a tank buster, and `all_tanks` only to one.
+pub fn effective_type<'a>(
+    instance: &BossAbilityInstance,
+    ty: &'a BossAbilityType,
+) -> Cow<'a, BossAbilityType> {
+    let o = &instance.overrides;
+    if o.is_empty() {
+        return Cow::Borrowed(ty);
+    }
+    let mut eff = ty.clone();
+    if let Some(v) = o.base_damage {
+        eff.base_damage = v;
+    }
+    if let Some(v) = o.damage_type {
+        eff.damage_type = v;
+    }
+    if let Some(v) = o.target_pattern {
+        if !(ty.tank_buster.is_some() && v == TargetPattern::Raidwide) {
+            eff.target_pattern = v;
+        }
+    }
+    if let Some(v) = o.boss_targetable {
+        eff.boss_targetable = v;
+    }
+    if let (Some(v), Some(tb)) = (o.all_tanks, eff.tank_buster.as_mut()) {
+        tb.all_tanks = v;
+    }
+    Cow::Owned(eff)
 }
 
 #[cfg(test)]
@@ -2450,5 +2610,89 @@ mod tests {
         assert!(!notes_of(&m)
             .iter()
             .any(|n| n.starts_with("Cast on the global")));
+    }
+
+    // ─── effective values of an instance ─────────────────────────────────────
+
+    fn overridable_type(tank_buster: Option<TankBuster>) -> BossAbilityType {
+        BossAbilityType {
+            id: "t".into(),
+            name: "Hit".into(),
+            base_damage: 1000.0,
+            damage_type: DamageType::Magical,
+            target_pattern: if tank_buster.is_some() {
+                TargetPattern::Targeted
+            } else {
+                TargetPattern::Raidwide
+            },
+            boss_targetable: true,
+            description: None,
+            tank_buster,
+            alias: None,
+            multi_hit: None,
+        }
+    }
+
+    fn with_overrides(overrides: BossInstanceOverrides) -> BossAbilityInstance {
+        BossAbilityInstance {
+            overrides,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_overrides_resolve_to_the_type_and_borrow_it() {
+        let ty = overridable_type(None);
+        let inst = BossAbilityInstance::default();
+        assert!(matches!(effective_type(&inst, &ty), Cow::Borrowed(_)));
+        assert_eq!(
+            resolve_boss_ability(&inst, &ty),
+            ResolvedBossAbility {
+                damage: 1000.0,
+                target_pattern: TargetPattern::Raidwide,
+                damage_type: DamageType::Magical,
+                boss_targetable: true,
+                all_tanks: false,
+            }
+        );
+    }
+
+    #[test]
+    fn overrides_replace_each_value_they_set() {
+        let ty = overridable_type(None);
+        let inst = with_overrides(BossInstanceOverrides {
+            base_damage: Some(5.0),
+            damage_type: Some(DamageType::Physical),
+            target_pattern: Some(TargetPattern::Stack),
+            boss_targetable: Some(false),
+            // Not a tank buster: ignored.
+            all_tanks: Some(true),
+        });
+        let eff = effective_type(&inst, &ty);
+        assert_eq!(
+            (
+                eff.base_damage,
+                eff.damage_type,
+                eff.target_pattern,
+                eff.boss_targetable,
+                eff.tank_buster
+            ),
+            (5.0, DamageType::Physical, TargetPattern::Stack, false, None)
+        );
+        assert!(!resolve_boss_ability(&inst, &ty).all_tanks);
+    }
+
+    #[test]
+    fn a_buster_takes_all_tanks_but_never_a_raidwide_pattern() {
+        let ty = overridable_type(Some(TankBuster::DEFAULT));
+        assert!(resolve_boss_ability(&BossAbilityInstance::default(), &ty).all_tanks);
+        let inst = with_overrides(BossInstanceOverrides {
+            target_pattern: Some(TargetPattern::Raidwide),
+            all_tanks: Some(false),
+            ..Default::default()
+        });
+        let r = resolve_boss_ability(&inst, &ty);
+        assert_eq!(r.target_pattern, TargetPattern::Targeted);
+        assert!(!r.all_tanks);
     }
 }

@@ -1,0 +1,8 @@
+The damage_physical.png, damage_magical.png and damage_unique.png files are art reused from Final Fantasy XIV
+(the damage type icons, as shown on the FFXIV Console Games Wiki Damage Types page).
+The other files in this folder are the app's own interface icons.
+
+FINAL FANTASY is a registered trademark of Square Enix Holdings Co., Ltd.
+
+Final Fantasy art and icons reused non-commercially under the
+[FINAL FANTASY® XIV Materials Usage License](https://support.na.square-enix.com/rule.php?id=5382).

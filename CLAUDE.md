@@ -75,3 +75,12 @@ For UI changes, also build (`cargo build --release -p ffxiv-timeline`) and look 
 - When a term is unclear or you're about to coin a synonym, check `CONTEXT.md` first and use the canonical word.
 - Respect the `_Avoid_` lists. If existing code or prose uses an avoided word, flag it — don't silently rewrite it (see §3).
 - When new work introduces a load-bearing domain term not yet in the glossary, surface it. Ask whether to add an entry rather than letting fresh vocabulary leak in unannotated.
+
+## 7. Delegate by Model Tier
+
+**Match the subagent model to the task. Most work goes to Sonnet 5.5.**
+
+- **Sonnet 5.5** (`sonnet`): the default for implementation, tests, exploration, reviews and fix passes.
+- **Opus 5.5** (`opus`): shorter tasks where good thinking matters, such as schema or format design, tricky algorithms, planning and the final review of risky changes.
+- **Haiku 5.5** (`haiku`): very simple, mechanical edits such as changing text or a constant. Haiku works fast and slips, so it must re-read its own diff (`git diff`) and check each change against the brief before it reports back.
+- Keep the main session to planning, briefs and coordination. Give every subagent a self-contained brief and always set its model explicitly.

@@ -1,20 +1,18 @@
-//! The expanded entry of an ability type: header (chevron, name field, remove), the type
+//! The expanded entry of an ability type: header (chevron, name field, tags, remove), the type
 //! fields, the instance list (phase-grouped from two phases on) and the add-placement form.
 
 use std::{collections::HashMap, rc::Rc};
 
 use gpui::{
     div, prelude::*, px, App, BoxShadow, Context, Entity, Focusable as _, FontWeight, IntoElement,
-    Render, Subscription, Window,
+    Render, SharedString, Subscription, Window,
 };
 use gpui_component::input::InputEvent;
 
 use ffxiv_timeline_core::{
-    domain::{
-        tank_buster::tank_buster_tag,
-        types::{
-            BossAbilityType, DamageType, TankBuster, TargetPattern, MAX_DESC_LEN, MAX_NAME_LEN,
-        },
+    domain::types::{
+        BossAbilityType, DamageType, MultiHit, TankBuster, TargetPattern, DEFAULT_HIT_SPACING_SEC,
+        MAX_DESC_LEN, MAX_NAME_LEN,
     },
     logic::{
         ability_color::ability_text_color,
@@ -22,7 +20,7 @@ use ffxiv_timeline_core::{
             base_damage_for_update, base_damage_valid, description_edit, group_by_phase,
             grouped_by_phase, instances_by_type, name_edit, tank_hits_valid, tank_spacing_valid,
             NameEdit, DAMAGE_TYPES, NAME_REQUIRED, TANK_BUSTER_PATTERNS, TANK_BUSTER_TANKS,
-            TARGET_PATTERNS, YES_NO,
+            TARGET_PATTERNS,
         },
     },
     state::timeline_store::BossTypePatch,
@@ -36,13 +34,16 @@ use super::{
     plain::{PlainLook, PlainTextarea, TextareaEvent},
     scroll::SidebarScroll,
     select::{SelectChanged, SelectField, SelectLook},
+    type_badges,
 };
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
-        controls::{AppButton, ButtonLook},
-        fields::{DraftEvent, FieldLook, NumberField, TextField},
+        buttons::{ButtonKind, ButtonSize},
+        checkbox::Checkbox,
+        controls::{delete_glyph, AppButton, ButtonLook},
+        fields::{field_label, DraftEvent, FieldLook, NumberField, TextField},
+        modals::delete_boss_type::request_delete,
         shared::observe_state,
         text::letter_spaced_upper,
         theme::{self, rgb_hex},
@@ -52,32 +53,41 @@ use crate::{
 /// Fired by the chevron.
 pub type ToggleCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// The fields only a tank buster has.
-struct TankFields {
-    tanks: Entity<SelectField>,
-    hits: Entity<NumberField>,
-    spacing: Entity<NumberField>,
-}
+/// The height of the header row: the content box of a collapsed list entry, so the name
+/// stays at the same height when the entry is expanded.
+const HEADER_HEIGHT: f32 = 23.2;
 
 pub struct TypeEditor {
     state: Entity<AppState>,
-    tank: Option<TankFields>,
+    /// The Hits on select; a tank buster only.
+    tanks: Option<Entity<SelectField>>,
+    hits: Entity<NumberField>,
+    spacing: Entity<NumberField>,
     type_id: String,
     scroll: Rc<SidebarScroll>,
     on_toggle: ToggleCallback,
     name: Entity<TextField>,
     /// The rejection message of the name field.
     name_error: Option<String>,
+    alias: Entity<TextField>,
     base_damage: Entity<NumberField>,
     damage_type: Entity<SelectField>,
     pattern: Entity<SelectField>,
-    targetable: Entity<SelectField>,
     description: Entity<PlainTextarea>,
     /// The description the textarea was last synced to.
     synced_description: String,
     rows: HashMap<String, Entity<InstanceRow>>,
     add: Entity<AddPlacementForm>,
     _subs: Vec<Subscription>,
+}
+
+/// The hit count and spacing the hit fields show for `ty`.
+fn hit_fields_of(ty: &BossAbilityType) -> (f64, f64) {
+    match (ty.tank_buster, ty.multi_hit) {
+        (Some(tb), _) => (f64::from(tb.hits), tb.hit_spacing_sec),
+        (None, Some(mh)) => (f64::from(mh.hits), mh.hit_spacing_sec),
+        (None, None) => (1.0, DEFAULT_HIT_SPACING_SEC),
+    }
 }
 
 fn damage_type_index(d: DamageType) -> usize {
@@ -154,6 +164,32 @@ impl TypeEditor {
             },
         ));
 
+        let alias = cx.new(|cx| {
+            TextField::new_text(
+                ty.alias.clone().unwrap_or_default(),
+                FieldLook::TypeField,
+                window,
+                cx,
+            )
+            .max_length(MAX_NAME_LEN, cx)
+        });
+        subs.push(
+            cx.subscribe_in(&alias, window, |this, _, ev: &DraftEvent<String>, _, cx| {
+                if let DraftEvent::Commit(draft) = ev {
+                    this.update_type(
+                        BossTypePatch {
+                            alias: Some(
+                                ffxiv_timeline_core::util::trim_whitespace(draft).to_string(),
+                            ),
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                    .ok();
+                }
+            }),
+        );
+
         let base_damage = cx.new(|cx| {
             NumberField::new_number(ty.base_damage, None, FieldLook::TypeField, window, cx)
                 .validate(|n| base_damage_valid(*n))
@@ -181,7 +217,7 @@ impl TypeEditor {
             SelectField::new(
                 &damage_labels,
                 damage_type_index(ty.damage_type),
-                SelectLook::TypeField,
+                SelectLook::Compact,
                 cx,
             )
         });
@@ -205,7 +241,7 @@ impl TypeEditor {
             SelectField::new(
                 &pattern_labels,
                 pattern_index(ty.target_pattern, is_buster),
-                SelectLook::TypeField,
+                SelectLook::Compact,
                 cx,
             )
         });
@@ -223,67 +259,47 @@ impl TypeEditor {
                 }
             }),
         );
-        let tank = ty.tank_buster.map(|tb| {
+        let tanks = ty.tank_buster.map(|tb| {
             let tanks = cx.new(|cx| {
                 SelectField::new(
                     &TANK_BUSTER_TANKS,
                     usize::from(!tb.all_tanks),
-                    SelectLook::TypeField,
+                    SelectLook::Compact,
                     cx,
                 )
             });
             subs.push(cx.subscribe(&tanks, |this, _, ev: &SelectChanged, cx| {
                 this.update_tank_buster(|tb| tb.all_tanks = ev.0 == 0, cx);
             }));
-            let hits = cx.new(|cx| {
-                NumberField::new_number(f64::from(tb.hits), None, FieldLook::TypeField, window, cx)
-                    .validate(|n| tank_hits_valid(*n))
-            });
-            subs.push(
-                cx.subscribe_in(&hits, window, |this, _, ev: &DraftEvent<f64>, _, cx| {
-                    if let DraftEvent::Commit(n) = ev {
-                        this.update_tank_buster(|tb| tb.hits = *n as u8, cx);
-                    }
-                }),
-            );
-            let spacing = cx.new(|cx| {
-                NumberField::new_number(tb.hit_spacing_sec, None, FieldLook::TypeField, window, cx)
-                    .validate(|n| tank_spacing_valid(*n))
-            });
-            subs.push(
-                cx.subscribe_in(&spacing, window, |this, _, ev: &DraftEvent<f64>, _, cx| {
-                    if let DraftEvent::Commit(n) = ev {
-                        this.update_tank_buster(|tb| tb.hit_spacing_sec = *n, cx);
-                    }
-                }),
-            );
-            TankFields {
-                tanks,
-                hits,
-                spacing,
-            }
+            tanks
         });
-        let targetable = cx.new(|cx| {
-            SelectField::new(
-                &YES_NO,
-                usize::from(!ty.boss_targetable),
-                SelectLook::TypeField,
-                cx,
-            )
+        let (series_hits, series_spacing) = hit_fields_of(ty);
+        let hits = cx.new(|cx| {
+            NumberField::new_number(series_hits, None, FieldLook::TypeField, window, cx)
+                .validate(|n| tank_hits_valid(*n))
         });
-        subs.push(
-            cx.subscribe(&targetable, |this, _, ev: &SelectChanged, cx| {
-                this.update_type(
-                    BossTypePatch {
-                        boss_targetable: Some(ev.0 == 0),
-                        ..Default::default()
-                    },
-                    cx,
-                )
-                .ok();
-            }),
-        );
-
+        subs.push(cx.subscribe_in(
+            &hits,
+            window,
+            |this, _, ev: &DraftEvent<f64>, window, cx| {
+                if let DraftEvent::Commit(n) = ev {
+                    this.commit_series(Some(*n), None, window, cx);
+                }
+            },
+        ));
+        let spacing = cx.new(|cx| {
+            NumberField::new_number(series_spacing, None, FieldLook::TypeField, window, cx)
+                .validate(|n| tank_spacing_valid(*n))
+        });
+        subs.push(cx.subscribe_in(
+            &spacing,
+            window,
+            |this, _, ev: &DraftEvent<f64>, window, cx| {
+                if let DraftEvent::Commit(n) = ev {
+                    this.commit_series(None, Some(*n), window, cx);
+                }
+            },
+        ));
         let synced_description = ty.description.clone().unwrap_or_default();
         let description = cx.new(|cx| {
             PlainTextarea::new(PlainLook::TypeTextarea, &synced_description, window, cx)
@@ -302,16 +318,18 @@ impl TypeEditor {
 
         Self {
             state,
-            tank,
+            tanks,
+            hits,
+            spacing,
             type_id,
             scroll,
             on_toggle,
             name,
             name_error: None,
+            alias,
             base_damage,
             damage_type,
             pattern,
-            targetable,
             description,
             synced_description,
             rows: HashMap::new(),
@@ -348,6 +366,55 @@ impl TypeEditor {
             cx,
         )
         .ok();
+    }
+
+    /// Commits the hit count or the spacing. A tank buster stores them in its own settings; any
+    /// other type keeps a hit series, which a single hit clears.
+    fn commit_series(
+        &mut self,
+        hits: Option<f64>,
+        spacing: Option<f64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spacing_committed = spacing.is_some();
+        let is_buster = self.state.read(cx).timeline().is_some_and(|t| {
+            t.boss_ability_types
+                .iter()
+                .any(|ty| ty.id == self.type_id && ty.tank_buster.is_some())
+        });
+        if is_buster {
+            self.update_tank_buster(
+                |tb| {
+                    if let Some(n) = hits {
+                        tb.hits = n as u8;
+                    }
+                    if let Some(n) = spacing {
+                        tb.hit_spacing_sec = n;
+                    }
+                },
+                cx,
+            );
+            return;
+        }
+        let hits = hits.unwrap_or_else(|| *self.hits.read(cx).value());
+        let spacing = spacing.unwrap_or_else(|| *self.spacing.read(cx).value());
+        self.update_type(
+            BossTypePatch {
+                multi_hit: Some(MultiHit {
+                    hits: hits as u8,
+                    hit_spacing_sec: spacing,
+                }),
+                ..Default::default()
+            },
+            cx,
+        )
+        .ok();
+        // Without a series there is nothing stored to show: the field keeps the typed value.
+        if spacing_committed {
+            self.spacing
+                .update(cx, |f, cx| f.set_value(spacing, window, cx));
+        }
     }
 
     /// Applies `patch` to this type; a rejected name is reported by the caller.
@@ -408,35 +475,15 @@ impl TypeEditor {
             .ok();
         }
     }
-
-    fn remove(&self, cx: &mut Context<Self>) {
-        let id = self.type_id.clone();
-        self.state.update(cx, |s, cx| {
-            s.edit(cx, |store, _| store.remove_boss_ability_type(&id));
-        });
-    }
 }
 
 /// A field row: the caption over the control.
-fn field(window: &Window, caption: &str, control: impl IntoElement) -> impl IntoElement {
+fn field(_window: &Window, caption: &str, control: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap(theme::rem(0.15))
-        .text_size(theme::rem(0.72))
-        .child(
-            div()
-                .text_size(theme::rem(0.62))
-                .line_height(theme::line_height(0.0, 0.62))
-                .text_color(rgb_hex(theme::TEXT_SUBTLE))
-                .child(letter_spaced_upper(
-                    window,
-                    caption,
-                    0.04,
-                    0.62,
-                    FontWeight::NORMAL,
-                )),
-        )
+        .gap(theme::rem(0.2))
+        .child(field_label(SharedString::from(caption.to_string())))
         .child(control)
 }
 
@@ -505,21 +552,24 @@ impl Render for TypeEditor {
                 cx,
             )
         });
-        if let (Some(tank), Some(tb)) = (&self.tank, ty.tank_buster) {
-            tank.tanks
-                .update(cx, |s, cx| s.set_selected(usize::from(!tb.all_tanks), cx));
-            if *tank.hits.read(cx).value() != f64::from(tb.hits) {
-                tank.hits
-                    .update(cx, |f, cx| f.set_value(f64::from(tb.hits), window, cx));
-            }
-            if *tank.spacing.read(cx).value() != tb.hit_spacing_sec {
-                tank.spacing
-                    .update(cx, |f, cx| f.set_value(tb.hit_spacing_sec, window, cx));
-            }
+        if let (Some(tanks), Some(tb)) = (&self.tanks, ty.tank_buster) {
+            tanks.update(cx, |s, cx| s.set_selected(usize::from(!tb.all_tanks), cx));
         }
-        self.targetable.update(cx, |s, cx| {
-            s.set_selected(usize::from(!ty.boss_targetable), cx)
-        });
+        let alias = ty.alias.clone().unwrap_or_default();
+        if *self.alias.read(cx).value() != alias {
+            self.alias
+                .update(cx, |f, cx| f.set_value(alias, window, cx));
+        }
+        let (hits, spacing) = hit_fields_of(&ty);
+        if *self.hits.read(cx).value() != hits {
+            self.hits.update(cx, |f, cx| f.set_value(hits, window, cx));
+        }
+        // A type without a series stores no spacing; its field keeps what was typed.
+        let has_series = ty.tank_buster.is_some() || ty.multi_hit.is_some();
+        if has_series && *self.spacing.read(cx).value() != spacing {
+            self.spacing
+                .update(cx, |f, cx| f.set_value(spacing, window, cx));
+        }
         let doc_description = ty.description.clone().unwrap_or_default();
         if doc_description != self.synced_description {
             self.synced_description = doc_description.clone();
@@ -593,68 +643,67 @@ impl Render for TypeEditor {
         };
 
         let toggle = self.on_toggle.clone();
-        let this = cx.weak_entity();
         let chevron = div().flex_none().child(
             AppButton::new(
                 "boss-type-chevron",
-                ButtonLook::Kind(ButtonKind::BossTypeChevron),
+                ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Compact)),
             )
             .label("\u{25be}")
             .on_click(move |_, window, cx| toggle(window, cx)),
         );
         let remove = {
-            let this = this.clone();
-            AppButton::new(
-                "boss-type-remove",
-                ButtonLook::Kind(ButtonKind::RemoveGlyph),
-            )
-            .label("\u{00d7}")
-            .tooltip("Delete type (also removes its instances)")
-            .on_click(move |_, _, cx| {
-                this.update(cx, |editor, cx| editor.remove(cx)).ok();
-            })
+            let type_id = self.type_id.clone();
+            delete_glyph("boss-type-remove")
+                .tooltip("Delete type (also removes its instances)")
+                .on_click(move |_, _, cx| request_delete(&type_id, cx))
         };
-        let summary = tank_buster_tag(&ty).map(|text| {
-            div()
-                .text_size(theme::rem(0.68))
-                .line_height(theme::line_height(0.0, 0.68))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb_hex(theme::TANK_BUSTER))
-                .child(text)
-        });
-        let name_field = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(theme::rem(0.2))
-            .child(self.name.clone())
-            .children(self.name_error.clone().map(form_error))
-            .children(summary);
         let header = div()
             .flex()
-            .items_start()
+            .items_center()
+            .h(px(HEADER_HEIGHT))
             .gap(theme::rem(0.3))
             .child(chevron)
-            .child(name_field)
+            .child(div().flex_1().min_w_0().child(self.name.clone()))
+            .child(type_badges(&ty))
             .child(remove);
+        let name_error = self.name_error.clone().map(form_error);
 
         let mut fields = div()
             .flex()
             .flex_col()
             .gap(theme::rem(0.35))
+            .child(field(window, "Alias", self.alias.clone()))
             .child(field(window, "Base damage", self.base_damage.clone()))
             .child(field(window, "Damage type", self.damage_type.clone()))
             .child(field(window, "Pattern", self.pattern.clone()));
-        if let Some(tank) = &self.tank {
-            fields = fields
-                .child(field(window, "Hits on", tank.tanks.clone()))
-                .child(field(window, "Hits per placement", tank.hits.clone()))
-                .child(field(window, "Seconds between hits", tank.spacing.clone()))
-                .child(placement_hint());
+        if let Some(tanks) = &self.tanks {
+            fields = fields.child(field(window, "Hits on", tanks.clone()));
         }
         let fields = fields
-            .child(field(window, "Boss targetable", self.targetable.clone()))
+            .child(field(window, "Hits per placement", self.hits.clone()))
+            .child(field(window, "Seconds between hits", self.spacing.clone()))
+            .child(placement_hint())
+            .child(
+                Checkbox::new("type-targetable")
+                    .checked(ty.boss_targetable)
+                    .label("Boss targetable", rgb_hex(theme::TEXT_LABEL), 0.78, 0.35)
+                    .on_change({
+                        let this = cx.weak_entity();
+                        move |v, _, cx| {
+                            this.update(cx, |f, cx| {
+                                f.update_type(
+                                    BossTypePatch {
+                                        boss_targetable: Some(v),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                )
+                                .ok();
+                            })
+                            .ok();
+                        }
+                    }),
+            )
             .child(field(window, "Description", self.description.clone()));
 
         let stripe = BoxShadow {
@@ -680,6 +729,7 @@ impl Render for TypeEditor {
             .bg(rgb_hex(theme::BG_BUTTON))
             .shadow(vec![stripe])
             .child(header)
+            .children(name_error)
             .child(fields)
             .children(list)
             .child(self.add.clone())

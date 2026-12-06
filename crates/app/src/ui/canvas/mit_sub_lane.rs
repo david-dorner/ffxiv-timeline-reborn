@@ -16,7 +16,7 @@
 //! a bar far outside the viewport is not built (culling), so the lane that owns the mit
 //! scrolls its x into view and plays the flash; the bar only draws the ring it is handed.
 
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{cell::Cell, collections::HashSet, rc::Rc, time::Instant};
 
 use gpui::{
     canvas, div, prelude::*, px, relative, AnyElement, App, Bounds, ClickEvent, Entity,
@@ -32,12 +32,15 @@ use ffxiv_timeline_core::{
             PlayerSlot,
         },
     },
-    logic::{damage_chip::DamageMark, mit_sub_lane::draw_ghost_label},
+    logic::{
+        damage_chip::DamageMark, mit_sub_lane::draw_ghost_label,
+        timeline_constants::seconds_to_timecode,
+    },
     state::timeline_store::MitInstanceInput,
 };
 
 use super::{
-    frame::{gridlines, sticky_layer, CanvasFrame, Sticky},
+    frame::{gridlines, pill_flips, sticky_layer, CanvasFrame, Sticky},
     lane_model::{CardHand, LaneModel},
     mit_bar::{self, MitBar},
     palette::{bar, placement_ghost, z},
@@ -198,13 +201,23 @@ impl RenderOnce for MitSubLane {
         let frame = CanvasFrame::get(cx);
         let p = frame.palette;
         let ty = self.mit_type;
-        let (dims, jump) = {
+        let (dims, jump, group_only) = {
             let app = AppState::get(cx).read(cx);
-            (app.view().row_size.dimensions(), app.mit_jump().cloned())
+            (
+                app.view().row_size.dimensions(),
+                app.mit_jump().cloned(),
+                app.view().group_mitigation_only,
+            )
         };
         let model = self.model.clone();
         let (timeline, evaluation) = (model.timeline().clone(), model.evaluation().clone());
         let all_mits = &timeline.mitigation_instances;
+        // With the Group mitigation filter on, casts that only land on their caster hide.
+        let hidden = if group_only {
+            model.non_group_mit_ids()
+        } else {
+            Default::default()
+        };
         let lane_key = format!("{}-{}", self.slot.id, ty.id);
 
         // Legality for this sub-lane, resolved once per document.
@@ -251,6 +264,7 @@ impl RenderOnce for MitSubLane {
                     jump: jump.as_ref(),
                     lane_key: &lane_key,
                     border_below: ty.max_charges > 1 && row_idx + 1 < rows,
+                    hidden: &hidden,
                 },
                 window,
                 cx,
@@ -280,6 +294,8 @@ struct RowCtx<'a> {
     ty: &'static MitigationType,
     placement: &'a Rc<ffxiv_timeline_core::domain::placement::SubLanePlacement>,
     partner_instances: &'a Rc<Vec<MitigationInstance>>,
+    /// Casts left off the lane by the Group mitigation filter.
+    hidden: &'a HashSet<String>,
     damage_marks: &'a Rc<Vec<DamageMark>>,
     row_idx: usize,
     row_instances: &'a Rc<Vec<MitigationInstance>>,
@@ -502,7 +518,10 @@ fn charge_row(c: RowCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
             if !frame.is_visible(x, 4.0) {
                 continue;
             }
-            let (colour, glow) = if m.lethal {
+            let selected = frame.is_selected_hit(m.effect_time);
+            let (colour, glow) = if selected {
+                (p.marker_selected_ring, Some(selected_glow(&p)))
+            } else if m.lethal {
                 (p.damage_guide_lethal, Some(lethal_glow()))
             } else {
                 (p.damage_guide, None)
@@ -512,8 +531,8 @@ fn charge_row(c: RowCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(x))
-                    .w(px(1.0))
+                    .left(px(x - if selected { 0.5 } else { 0.0 }))
+                    .w(px(if selected { 2.0 } else { 1.0 }))
                     .bg(colour)
                     .when_some(glow, |d, g| d.shadow(vec![g])),
             );
@@ -562,6 +581,9 @@ fn charge_row(c: RowCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
     for (inst, rest) in c.row_instances.iter().zip(c.layouts) {
         let (left, width) = (rest.left, rest.total_w);
         crate::ui::perf::count("n_bars_seen");
+        if c.hidden.contains(&inst.id) {
+            continue;
+        }
         let children = c.model.children(&inst.id);
         let states = {
             let _perf = crate::ui::perf::scope("bar_states");
@@ -745,7 +767,7 @@ fn ghost_element(
         root = root.child(
             div()
                 .absolute()
-                .left(px((px_per_sec as f32 / 2.0 - icon_size / 2.0).max(0.0)))
+                .left_0()
                 .top(relative(0.5))
                 .mt(px(-icon_size / 2.0))
                 .opacity(0.55)
@@ -755,9 +777,7 @@ fn ghost_element(
         root = root.child(
             div()
                 .absolute()
-                .left(px(
-                    (px_per_sec as f32 / 2.0 + icon_size / 2.0 - 7.0).max(0.0)
-                ))
+                .left(px(icon_size - 7.0))
                 .top(px(GHOST_INSET - 1.0))
                 .size(px(12.0))
                 .flex()
@@ -778,50 +798,68 @@ fn ghost_element(
         GhostKind::Again { label } | GhostKind::Child { label, .. } => Some(label.clone()),
         GhostKind::Refused { message } => Some(message.clone()),
     };
-    if let Some(label) = label {
-        let accent = if refused {
-            rgb_hex(bar::NEEDS_TARGET)
-        } else {
-            p.sub_lane_border
-        };
-        let pill = div()
-            .h(px(18.0))
-            .px(px(6.0))
+    // The snapped time always shows; the words follow it when there are any.
+    let time = seconds_to_timecode(sec);
+    let text = match &label {
+        Some(label) => format!("{time} · {label}"),
+        None => time,
+    };
+    let accent = if refused {
+        rgb_hex(bar::NEEDS_TARGET)
+    } else {
+        p.sub_lane_border
+    };
+    let text_color = if refused {
+        rgb_hex(bar::BADGE_UNSET_TEXT)
+    } else if label.is_some() {
+        rgb_hex(theme::TEXT)
+    } else {
+        rgb_hex(theme::TEXT_MUTED)
+    };
+    let pill = div()
+        .h(px(18.0))
+        .px(px(6.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .whitespace_nowrap()
+        .rounded(px(theme::RADIUS_SM))
+        .border_1()
+        .border_color(accent)
+        .bg(rgb_hex(theme::BG_POPOVER))
+        .text_color(text_color)
+        .text_size(px(11.0))
+        .line_height(px(14.0))
+        .child(text.clone());
+    // Right of the ghost's icon cell; left of it when the words would run past the
+    // visible part of the track. The box that holds the words is wider than they are
+    // and right-aligned, so the words end next to the ghost either way.
+    let start = icon_size + 6.0;
+    let room = LABEL_CHAR_PX * text.chars().count() as f32 + LABEL_PAD_PX;
+    let flip = pill_flips(x, start, room, visible_end);
+    root = root.child(
+        div()
+            .absolute()
+            .left(px(if flip { -room - 4.0 } else { start }))
+            .top(relative(0.5))
+            .mt(px(-9.0))
+            .w(px(room))
             .flex()
-            .flex_none()
-            .items_center()
-            .whitespace_nowrap()
-            .rounded(px(theme::RADIUS_SM))
-            .border_1()
-            .border_color(accent)
-            .bg(rgb_hex(theme::BG_POPOVER))
-            .text_color(rgb_hex(if refused {
-                bar::BADGE_UNSET_TEXT
-            } else {
-                theme::TEXT
-            }))
-            .text_size(px(11.0))
-            .line_height(px(14.0))
-            .child(label.clone());
-        // Right of the ghost's first cell; left of it when the words would run past the
-        // visible part of the track. The box that holds the words is wider than they are
-        // and right-aligned, so the words end next to the ghost either way.
-        let start = px_per_sec as f32 / 2.0 + icon_size / 2.0 + 6.0;
-        let room = LABEL_CHAR_PX * label.chars().count() as f32 + LABEL_PAD_PX;
-        let flip = x + start + room > visible_end;
-        root = root.child(
-            div()
-                .absolute()
-                .left(px(if flip { -room - 4.0 } else { start }))
-                .top(relative(0.5))
-                .mt(px(-9.0))
-                .w(px(room))
-                .flex()
-                .when(flip, |d| d.justify_end())
-                .child(pill),
-        );
-    }
+            .when(flip, |d| d.justify_end())
+            .child(pill),
+    );
     root.into_any_element()
+}
+
+/// Glow of the selected placement's boss-hit guides: the selection ring colour.
+pub(super) fn selected_glow(p: &super::palette::CanvasPalette) -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color: p.marker_selected_ring,
+        offset: gpui::point(px(0.0), px(0.0)),
+        blur_radius: px(4.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }
 }
 
 /// Glow of a lethal boss-hit guide: 3px blur.

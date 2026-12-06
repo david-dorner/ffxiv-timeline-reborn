@@ -28,7 +28,7 @@ use super::form_input::{input_state, plain_input, JOB_DEFAULTS_INPUT};
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
         modal::{form_actions, modal_header, Modal},
         shared::JobIcon,
@@ -477,18 +477,17 @@ impl Render for JobDefaultsModal {
                 "Updates roster slots still on their default; hand-tuned values and empty slots are left alone.",
             ))
             .child(form_actions(
-                0.75,
                 [
                     AppButton::new(
                         "job-defaults-cancel",
-                        ButtonLook::Kind(ButtonKind::LinkButton),
+                        ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
                     )
                     .label("Cancel")
                     .on_click(move |_, _, cx| close(cx))
                     .into_any_element(),
                     AppButton::new(
                         "job-defaults-save",
-                        ButtonLook::Kind(ButtonKind::FormPrimary),
+                        ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
                     )
                     .label("Save")
                     .disabled(!dirty)
@@ -496,7 +495,7 @@ impl Render for JobDefaultsModal {
                     .into_any_element(),
                     AppButton::new(
                         "job-defaults-save-apply",
-                        ButtonLook::Kind(ButtonKind::FormPrimary),
+                        ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)),
                     )
                     .label("Save & Apply")
                     .disabled(!dirty)

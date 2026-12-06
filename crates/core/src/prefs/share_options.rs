@@ -7,6 +7,7 @@
 //! the renderer imports it.
 //! See CONTEXT.md -> "Share".
 
+use crate::domain::boss_ability_name::AliasDisplay;
 use crate::json::Json;
 
 /// File name in the AppData directory.
@@ -58,6 +59,16 @@ pub struct ShareOptions {
     pub header_range: bool,
     pub header_roster: bool,
     pub group_by_phase: bool,
+    /// List only the mitigation that covers someone besides its caster.
+    pub group_mitigation_only: bool,
+    /// Leave the tank busters out.
+    pub hide_tank_busters: bool,
+    /// List every hit of a multi-hit ability (otherwise only the first, with its count).
+    pub all_hits: bool,
+    /// Name a cast's lead time when it is made long before the hit.
+    pub show_lead_time: bool,
+    /// Which of an ability's names the digest shows.
+    pub alias_display: AliasDisplay,
 }
 
 /// Defaults reproduce the exact standard digest, so a never-touched
@@ -74,6 +85,11 @@ pub const DEFAULT_SHARE_OPTIONS: ShareOptions = ShareOptions {
     header_range: true,
     header_roster: false,
     group_by_phase: true,
+    group_mitigation_only: false,
+    hide_tank_busters: false,
+    all_hits: false,
+    show_lead_time: true,
+    alias_display: AliasDisplay::Alias,
 };
 
 impl Default for ShareOptions {
@@ -96,6 +112,11 @@ pub enum ShareOption {
     HeaderRange(bool),
     HeaderRoster(bool),
     GroupByPhase(bool),
+    GroupMitigationOnly(bool),
+    HideTankBusters(bool),
+    AllHits(bool),
+    ShowLeadTime(bool),
+    AliasDisplay(AliasDisplay),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,6 +140,11 @@ impl ShareOptionsStore {
             ShareOption::HeaderRange(v) => o.header_range = v,
             ShareOption::HeaderRoster(v) => o.header_roster = v,
             ShareOption::GroupByPhase(v) => o.group_by_phase = v,
+            ShareOption::GroupMitigationOnly(v) => o.group_mitigation_only = v,
+            ShareOption::HideTankBusters(v) => o.hide_tank_busters = v,
+            ShareOption::AllHits(v) => o.all_hits = v,
+            ShareOption::ShowLeadTime(v) => o.show_lead_time = v,
+            ShareOption::AliasDisplay(v) => o.alias_display = v,
         }
     }
 
@@ -126,6 +152,26 @@ impl ShareOptionsStore {
     pub fn set_all(&mut self, options: ShareOptions) {
         self.options = options;
     }
+}
+
+fn alias_display_str(mode: AliasDisplay) -> &'static str {
+    match mode {
+        AliasDisplay::Official => "official",
+        AliasDisplay::Alias => "alias",
+        AliasDisplay::AliasWithOfficial => "aliasWithOfficial",
+        AliasDisplay::OfficialWithAlias => "officialWithAlias",
+    }
+}
+
+fn alias_display_parse(s: &str) -> Option<AliasDisplay> {
+    [
+        AliasDisplay::Official,
+        AliasDisplay::Alias,
+        AliasDisplay::AliasWithOfficial,
+        AliasDisplay::OfficialWithAlias,
+    ]
+    .into_iter()
+    .find(|m| alias_display_str(*m) == s)
 }
 
 /// Forgiving, shape-only parse: unknown keys dropped, wrong-typed booleans coerced
@@ -154,6 +200,15 @@ pub fn parse_share_options(json: &str) -> ShareOptions {
         header_range: b("headerRange", d.header_range),
         header_roster: b("headerRoster", d.header_roster),
         group_by_phase: b("groupByPhase", d.group_by_phase),
+        group_mitigation_only: b("groupMitigationOnly", d.group_mitigation_only),
+        hide_tank_busters: b("hideTankBusters", d.hide_tank_busters),
+        all_hits: b("allHits", d.all_hits),
+        show_lead_time: b("showLeadTime", d.show_lead_time),
+        alias_display: o
+            .get("aliasDisplay")
+            .and_then(|v| v.as_str())
+            .and_then(alias_display_parse)
+            .unwrap_or(d.alias_display),
     }
 }
 
@@ -171,6 +226,14 @@ pub fn serialize_share_options(o: &ShareOptions) -> String {
         ("headerRange", Json::Bool(o.header_range)),
         ("headerRoster", Json::Bool(o.header_roster)),
         ("groupByPhase", Json::Bool(o.group_by_phase)),
+        ("groupMitigationOnly", Json::Bool(o.group_mitigation_only)),
+        ("hideTankBusters", Json::Bool(o.hide_tank_busters)),
+        ("allHits", Json::Bool(o.all_hits)),
+        ("showLeadTime", Json::Bool(o.show_lead_time)),
+        (
+            "aliasDisplay",
+            Json::str(alias_display_str(o.alias_display)),
+        ),
     ])
     .to_pretty_string()
 }
@@ -243,7 +306,7 @@ mod tests {
     fn serialize_matches_the_expected_shape_and_key_order() {
         assert_eq!(
             serialize_share_options(&DEFAULT_SHARE_OPTIONS),
-            "{\n  \"attribution\": \"job\",\n  \"showDamageType\": true,\n  \"showTargetPattern\": false,\n  \"showDamage\": false,\n  \"showUncovered\": false,\n  \"includeHiddenSlots\": false,\n  \"listEachMitOnce\": false,\n  \"headerTitle\": true,\n  \"headerRange\": true,\n  \"headerRoster\": false,\n  \"groupByPhase\": true\n}"
+            "{\n  \"attribution\": \"job\",\n  \"showDamageType\": true,\n  \"showTargetPattern\": false,\n  \"showDamage\": false,\n  \"showUncovered\": false,\n  \"includeHiddenSlots\": false,\n  \"listEachMitOnce\": false,\n  \"headerTitle\": true,\n  \"headerRange\": true,\n  \"headerRoster\": false,\n  \"groupByPhase\": true,\n  \"groupMitigationOnly\": false,\n  \"hideTankBusters\": false,\n  \"allHits\": false,\n  \"showLeadTime\": true,\n  \"aliasDisplay\": \"alias\"\n}"
         );
     }
 

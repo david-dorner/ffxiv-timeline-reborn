@@ -8,7 +8,7 @@
 //! | [`slot_of_mit`], [`collapse_title`] | the lane a mit sits in / the lane collapse toggle's tooltip |
 //! | [`tick_spacing_px`], [`pre_pull_offset_px`] | gridline spacing / pre-pull gridline offset |
 //! | [`zoom_percent`], [`tick_label`], [`zoom_readout`] | toolbar readout `"100% · 5s"` |
-//! | [`CHIP_POSITION_OPTIONS`], [`BOSS_LINE_OPTIONS`] | toolbar toggle groups |
+//! | [`CHIP_POSITION_OPTIONS`], [`BOSS_LINE_OPTIONS`], [`MITIGATION_FILTER_OPTIONS`], [`TANK_BUSTER_OPTIONS`] | toolbar toggle groups |
 //! | [`has_clearable_content`], [`clear_button_title`] | Clear Timeline button enable / tooltip |
 //!
 //! The scroll surface itself (scroll offset, resize observation) is view
@@ -172,7 +172,13 @@ pub const CHIP_POSITION_OPTIONS: [(ChipPosition, &str); 3] = [
     (ChipPosition::Bottom, "Bottom"),
 ];
 /// `BossGuidesState::visible` value -> label.
-pub const BOSS_LINE_OPTIONS: [(bool, &str); 2] = [(true, "Show"), (false, "Hide")];
+pub const BOSS_LINE_OPTIONS: [(bool, &str); 2] = [(true, "Shown"), (false, "Hidden")];
+/// `ViewSettings::group_mitigation_only` value -> label.
+pub const MITIGATION_FILTER_OPTIONS: [(bool, &str); 2] = [(false, "All"), (true, "Group only")];
+/// `ViewSettings::hide_tank_busters` value -> label.
+pub const TANK_BUSTER_OPTIONS: [(bool, &str); 2] = [(false, "Shown"), (true, "Hidden")];
+/// `ViewSettings::pin_boss_lane` value -> label.
+pub const PIN_BOSS_LANE_OPTIONS: [(bool, &str); 2] = [(true, "On"), (false, "Off")];
 
 pub const ZOOM_OUT_TITLE: &str = "Zoom out (Ctrl/Alt + wheel)";
 pub const ZOOM_IN_TITLE: &str = "Zoom in (Ctrl/Alt + wheel)";
@@ -318,6 +324,8 @@ mod tests {
                 boss_targetable: true,
                 tank_buster: None,
                 description: None,
+                alias: None,
+                multi_hit: None,
             })
             .expect("type");
         assert!(has_clearable_content(store.timeline().map(|t| &**t)));

@@ -247,6 +247,8 @@ pub fn build() -> TimelineFile {
                 boss_targetable: targetable,
                 tank_buster: None,
                 description: (!description.is_empty()).then(|| description.to_string()),
+                alias: None,
+                multi_hit: None,
             })
             .expect("boss type");
         type_ids.push(id);
@@ -257,6 +259,7 @@ pub fn build() -> TimelineFile {
                 type_id: type_ids[type_idx].clone(),
                 effect_time: time,
                 target_slot_ids: slots(targets),
+                ..Default::default()
             })
             .expect("boss instance");
     }
@@ -278,12 +281,14 @@ pub fn build() -> TimelineFile {
         .add_phase(PhaseInput {
             start_time: 120.0,
             name: "Mid-fight".to_string(),
+            kind: Default::default(),
         })
         .expect("phase");
     store
         .add_phase(PhaseInput {
             start_time: 240.0,
             name: "Enrage".to_string(),
+            kind: Default::default(),
         })
         .expect("phase");
     let first_phase = store

@@ -13,15 +13,18 @@ use gpui::{
 };
 
 use ffxiv_timeline_core::{
-    domain::types::{Phase, MAX_NAME_LEN},
+    domain::{
+        phases::{phase_labels, PhaseLabel},
+        types::{Phase, PhaseKind, MAX_NAME_LEN},
+    },
     logic::phases_panel::{delete_enabled, delete_title, name_commit, pill_text},
 };
 
 use crate::{
     app::state::{AppState, ModalKind},
     ui::{
-        buttons::ButtonKind,
-        controls::{AppButton, ButtonLook},
+        buttons::{ButtonKind, ButtonSize},
+        controls::{delete_glyph, AppButton, ButtonLook},
         fields::{DraftEvent, FieldLook, TextField, TimecodeField},
         shared::observe_state,
         text::{letter_spaced, letter_spaced_upper},
@@ -157,8 +160,8 @@ fn header(window: &Window) -> impl IntoElement {
         )
 }
 
-/// The `P{ordinal}` pill of a phase row.
-fn pill(window: &Window, ordinal: usize) -> impl IntoElement {
+/// The `P2` / `I1` pill of a phase row.
+fn pill(window: &Window, label: &PhaseLabel) -> impl IntoElement {
     div()
         .flex_none()
         .px(theme::rem(0.35))
@@ -173,7 +176,7 @@ fn pill(window: &Window, ordinal: usize) -> impl IntoElement {
         .font_weight(FontWeight::BOLD)
         .child(letter_spaced(
             window,
-            pill_text(ordinal),
+            pill_text(label),
             0.04,
             0.7,
             FontWeight::BOLD,
@@ -190,16 +193,14 @@ impl Render for PhasesPanel {
             .map(|t| t.phases.clone())
             .unwrap_or_default();
         self.rows.retain(|id, _| phases.iter().any(|p| &p.id == id));
+        let labels = phase_labels(&phases);
 
         let state = self.state.clone();
-        let add = AppButton::new(
-            "add-phase-toggle",
-            ButtonLook::Kind(ButtonKind::AddPhaseToggle),
-        )
-        .label("+ Add Phase")
-        .on_click(move |_, _, cx| {
-            state.update(cx, |s, cx| s.open_modal(ModalKind::AddPhase, cx));
-        });
+        let add = AppButton::new("add-phase-toggle", ButtonLook::Kind(ButtonKind::DashedAdd))
+            .label("+ Add Phase")
+            .on_click(move |_, _, cx| {
+                state.update(cx, |s, cx| s.open_modal(ModalKind::AddPhase, cx));
+            });
 
         let mut panel = div()
             .flex()
@@ -227,23 +228,49 @@ impl Render for PhasesPanel {
 
                 let state = self.state.clone();
                 let phase_id = phase.id.clone();
-                let delete = AppButton::new(
-                    ("phase-row-delete", idx),
-                    ButtonLook::Kind(ButtonKind::PhaseRowDelete),
-                )
-                .label("×")
-                .tooltip(delete_title(is_first))
-                .disabled(!delete_enabled(is_first))
-                .on_click(move |_, _, cx| {
-                    state.update(cx, |s, cx| {
-                        s.edit(cx, |store, _| store.delete_phase(&phase_id));
+                let delete = delete_glyph(("phase-row-delete", idx))
+                    .tooltip(delete_title(is_first))
+                    .disabled(!delete_enabled(is_first))
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| {
+                            s.edit(cx, |store, _| store.delete_phase(&phase_id));
+                        });
                     });
+
+                let kind_switch = (!is_first).then(|| {
+                    let state = self.state.clone();
+                    let phase_id = phase.id.clone();
+                    let is_intermission = phase.kind == PhaseKind::Intermission;
+                    // The label is the action: "P" switches an intermission back.
+                    AppButton::new(
+                        ("phase-row-kind", idx),
+                        ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Compact)),
+                    )
+                    .label(if is_intermission { "P" } else { "I" })
+                    .tooltip(if is_intermission {
+                        "Intermission (click to make it a phase)"
+                    } else {
+                        "Phase (click to make it an intermission)"
+                    })
+                    .on_click(move |_, _, cx| {
+                        let kind = if is_intermission {
+                            PhaseKind::Phase
+                        } else {
+                            PhaseKind::Intermission
+                        };
+                        state.update(cx, |s, cx| {
+                            // The first row has no switch, so the store cannot refuse.
+                            let _ = s.edit(cx, |store, _| store.set_phase_kind(&phase_id, kind));
+                        });
+                    })
                 });
 
+                // [pill] [name] [Starts at time] [I/P] [x]: the toggle and delete stay on the
+                // first line at the right; only "Starts at" wraps below the name when narrow.
                 list = list.child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(theme::rem(0.4))
                         .px(theme::rem(0.4))
                         .py(theme::rem(0.3))
@@ -251,14 +278,65 @@ impl Render for PhasesPanel {
                         .border_1()
                         .border_color(rgb_hex(theme::BORDER_PANEL_RULE))
                         .rounded(px(theme::RADIUS_SM))
-                        .child(pill(window, idx + 1))
-                        .child(div().flex_1().min_w_0().child(name))
-                        .child(div().flex_none().w(px(64.)).child(start))
-                        .child(delete),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_x(theme::rem(0.4))
+                                .gap_y(theme::rem(0.25))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_w(theme::rem(6.0))
+                                        .min_h(px(LINE_PX))
+                                        .items_center()
+                                        .gap(theme::rem(0.4))
+                                        .child(pill(window, &labels[idx]))
+                                        .child(div().flex_1().min_w_0().child(name)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .min_h(px(LINE_PX))
+                                        .items_center()
+                                        .gap(theme::rem(0.4))
+                                        .child(
+                                            div()
+                                                .text_size(theme::rem(0.68))
+                                                .line_height(theme::line_height(0.0, 0.68))
+                                                .text_color(rgb_hex(theme::TEXT_MUTED))
+                                                .child("Starts at"),
+                                        )
+                                        .child(div().flex_none().w(px(52.)).child(start)),
+                                ),
+                        )
+                        // The buttons are centred on the first line, like the time field.
+                        .children(kind_switch.map(line_centered))
+                        // The first row has no switch; keep its slot so the time fields line up.
+                        .when(is_first, |d| d.child(div().flex_none().w(px(20.))))
+                        .child(line_centered(delete)),
                 );
             }
             panel = panel.child(list);
         }
         panel.child(add)
     }
+}
+
+/// Height of a phase row's first line; the fields and buttons on it centre in this.
+const LINE_PX: f32 = 28.0;
+
+/// Centres a button on the first line of a phase row.
+fn line_centered(button: impl IntoElement) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(LINE_PX))
+        .child(button)
 }

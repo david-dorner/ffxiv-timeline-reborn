@@ -15,7 +15,7 @@ use super::form_input::{input_state, plain_input, ADD_PHASE_INPUT};
 use crate::{
     app::state::AppState,
     ui::{
-        buttons::ButtonKind,
+        buttons::{ButtonKind, ButtonSize},
         controls::{AppButton, ButtonLook},
         fields::limit_length,
         modal::{form_actions, modal_field, Modal},
@@ -115,7 +115,6 @@ impl Render for RenameTimelineModal {
 
         Modal::new("rename-timeline", 400.0)
             .title("Rename Timeline")
-            .escape_closes(false)
             .on_close(move |_, cx| entity.update(cx, |_, cx| cx.emit(RenameEvent::Close)))
             .child(modal_field("Name", input))
             .children(self.error.clone().map(|message| {
@@ -126,25 +125,22 @@ impl Render for RenameTimelineModal {
                     .text_color(rgb_hex(theme::DANGER_TEXT))
                     .child(message)
             }))
-            .child(form_actions(
-                0.75,
-                [
-                    AppButton::new(
-                        "rename-timeline-cancel",
-                        ButtonLook::Kind(ButtonKind::LinkButton),
-                    )
-                    .label("Cancel")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(RenameEvent::Close)))
-                    .into_any_element(),
-                    AppButton::new(
-                        "rename-timeline-confirm",
-                        ButtonLook::Kind(ButtonKind::FormPrimary),
-                    )
-                    .label("Rename")
-                    .disabled(!valid)
-                    .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
-                    .into_any_element(),
-                ],
-            ))
+            .child(form_actions([
+                AppButton::new(
+                    "rename-timeline-cancel",
+                    ButtonLook::Kind(ButtonKind::Secondary(ButtonSize::Regular)),
+                )
+                .label("Cancel")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(RenameEvent::Close)))
+                .into_any_element(),
+                AppButton::new(
+                    "rename-timeline-confirm",
+                    ButtonLook::Kind(ButtonKind::Primary(ButtonSize::Regular)),
+                )
+                .label("Rename")
+                .disabled(!valid)
+                .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
+                .into_any_element(),
+            ]))
     }
 }

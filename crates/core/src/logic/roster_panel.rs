@@ -111,15 +111,6 @@ pub fn shows_strength(slot: &PlayerSlot) -> bool {
     slot.job.job().is_some_and(job_has_strength)
 }
 
-/// The lane visibility toggle's text.
-pub fn visibility_text(hidden: bool) -> &'static str {
-    if hidden {
-        "Show"
-    } else {
-        "Hide"
-    }
-}
-
 /// The lane visibility toggle's `title`.
 pub fn visibility_title(hidden: bool) -> &'static str {
     if hidden {
@@ -304,8 +295,6 @@ mod tests {
 
     #[test]
     fn visibility_texts() {
-        assert_eq!(visibility_text(true), "Show");
-        assert_eq!(visibility_text(false), "Hide");
         assert_eq!(visibility_title(true), "Show this lane on the timeline");
         assert_eq!(visibility_title(false), "Hide this lane from the timeline");
         assert_eq!(hp_field_label(7), "HP for slot 8");

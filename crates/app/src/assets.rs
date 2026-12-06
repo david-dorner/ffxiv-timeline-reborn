@@ -45,6 +45,11 @@ pub fn exists(path: &str) -> bool {
     lookup(path).is_some()
 }
 
+/// The embedded bytes at `path`, when there are any.
+pub fn bytes(path: &str) -> Option<Cow<'static, [u8]>> {
+    lookup(path)
+}
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match lookup(path) {

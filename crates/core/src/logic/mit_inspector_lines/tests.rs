@@ -102,6 +102,8 @@ fn run_with_roster(mits: Vec<MitigationInstance>, hits: &[Hit], roster: Roster) 
                 boss_targetable: true,
                 tank_buster: None,
                 description: None,
+                alias: None,
+                multi_hit: None,
             };
             let inst = BossAbilityInstance {
                 id: (*id).into(),

@@ -68,6 +68,8 @@ use super::{
 use crate::{
     app::state::AppState,
     ui::{
+        buttons::ButtonKind,
+        controls::{AppButton, ButtonLook},
         focus::offset_outline,
         icons::{icon, mit_icon, IconName},
         panels::target_picker::{TargetPicker, TargetPickerProps, POPOVER_PRIORITY},
@@ -396,10 +398,10 @@ fn layout(
         px_per_sec: frame.px_per_sec,
         lane_end_sec: frame.lane_duration_sec - (render_t - inst.effect_time),
         bar_height_px: f64::from(bar_h),
-        icon_right_px: frame.px_per_sec / 2.0 + icon_size / 2.0,
+        icon_right_px: icon_size,
     });
 
-    let dur_w = (geo.duration_px.max(fx.end_px) as f32).max(MIN_DURATION_PX);
+    let dur_w = (geo.duration_px.max(fx.end_px) as f32).max(MIN_DURATION_PX.max(icon_size as f32));
     let held_w = geo.held_extension_px as f32;
     // Effects of a follow-up can run past the cast's own active band; the recast
     // still ends at the cooldown, so the tail gives up what they cover.
@@ -795,8 +797,7 @@ impl RenderOnce for MitBar {
         let pal = LanePalette::of(frame.palette.light);
         let inst = self.instance;
         let ty = self.mit_type;
-        let (px_per_sec, lane_duration, start_sec) =
-            (frame.px_per_sec, frame.lane_duration_sec, frame.start_sec);
+        let (px_per_sec, start_sec) = (frame.px_per_sec, frame.start_sec);
 
         // ── Everything read from the shared state, owned so the borrow ends here ──
         let app_entity = AppState::get(cx);
@@ -815,7 +816,7 @@ impl RenderOnce for MitBar {
             )
         };
         let (bar_h, icon_size) = (dims.mit_bar_height as f32, dims.mit_icon_size as f32);
-        let icon_right = (px_per_sec / 2.0) as f32 + icon_size / 2.0;
+        let icon_right = icon_size;
         let roster = &timeline.roster;
         let state_of = evaluation.per_instance.get(&inst.id);
         let resolved = evaluation.resolution.get(&inst.id);
@@ -927,7 +928,7 @@ impl RenderOnce for MitBar {
                         child_type: ct,
                         parent_window: &parent_window,
                         siblings: child_instances.as_slice(),
-                        fight_duration_sec: frame.lane_duration_sec,
+                        fight_duration_sec: frame.fight_end_sec,
                     };
                     if let Some(t) = child_add_time(&args, *child_row, Some(sec)) {
                         let at = seconds_to_timecode(t);
@@ -1347,7 +1348,7 @@ impl RenderOnce for MitBar {
             })
             .copied()
             .unwrap_or(ty.name.as_str());
-        let icon_left = (px_per_sec / 2.0) as f32 - icon_size / 2.0;
+        let icon_left = 0.0_f32;
         root = root.child(
             div()
                 .absolute()
@@ -1433,7 +1434,7 @@ impl RenderOnce for MitBar {
                 child_type: ct,
                 parent_window: &parent_window,
                 siblings: child_instances.as_slice(),
-                fight_duration_sec: lane_duration,
+                fight_duration_sec: frame.fight_end_sec,
             };
             let (hovered, badge_hovered) = {
                 let u = ui.read(cx);
@@ -1634,7 +1635,7 @@ impl RenderOnce for MitBar {
             let mut child_icon = div()
                 .id(SharedString::from(format!("mit-child-icon-{}", child.id)))
                 .absolute()
-                .left(px(icon_left_px as f32 - icon_size / 2.0))
+                .left(px(icon_left_px as f32))
                 .top(relative(0.5))
                 .mt(px(-icon_size / 2.0))
                 .size(px(icon_size))
@@ -1647,7 +1648,7 @@ impl RenderOnce for MitBar {
                         child: &child_clone,
                         child_type: child_type_ref,
                         zone,
-                        fight_duration_sec: lane_duration,
+                        fight_duration_sec: frame.fight_end_sec,
                         siblings: &siblings,
                     });
                     let g = DragGesture::begin(
@@ -1695,30 +1696,35 @@ impl RenderOnce for MitBar {
                 let child_id = child.id.clone();
                 child_icon = child_icon.child(
                     div()
-                        .id(SharedString::from(format!("mit-child-x-{}", child.id)))
+                        .id(SharedString::from(format!("mit-child-x-wrap-{}", child.id)))
                         .on_hover(drop_ghost.clone())
                         .absolute()
                         .top(px(-7.0))
                         .right(px(-7.0))
                         .size(px(14.0))
                         .rounded_full()
+                        .overflow_hidden()
                         .block_mouse_except_scroll()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(rgb_hex(bar::CHILD_X_BG))
-                        .hover(|s| s.bg(rgb_hex(bar::CHILD_X_HOVER)))
-                        .text_color(rgb_hex(theme::TEXT_ON_SOLID))
-                        .text_size(px(12.0))
-                        .line_height(px(12.0))
-                        .cursor_pointer()
-                        .tooltip(|window, cx| Tooltip::new(REMOVE_CHILD_TITLE).build(window, cx))
-                        .on_click(move |_, _, cx| {
-                            AppState::get(cx).update(cx, |s, cx| {
-                                s.edit(cx, |store, _| store.remove_mitigation_instance(&child_id));
-                            });
-                        })
-                        .child("×"),
+                        .bg(rgb_hex(theme::BG_FIELD))
+                        .child(
+                            AppButton::new(
+                                SharedString::from(format!("mit-child-x-{}", child.id)),
+                                ButtonLook::Kind(ButtonKind::DeleteGlyph),
+                            )
+                            .label("\u{00d7}")
+                            .width(14.0)
+                            .tooltip(REMOVE_CHILD_TITLE)
+                            .on_click(move |_, _, cx| {
+                                AppState::get(cx).update(cx, |s, cx| {
+                                    s.edit(cx, |store, _| {
+                                        store.remove_mitigation_instance(&child_id)
+                                    });
+                                });
+                            }),
+                        ),
                 );
             }
             if let Some(a) = sub_flash {

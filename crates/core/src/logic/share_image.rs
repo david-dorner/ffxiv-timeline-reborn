@@ -1,17 +1,13 @@
 //! Pure helpers for the Share image: the pixel-ratio clamp ([`clamp_pixel_ratio`]),
 //! the filename sanitiser ([`sanitize_filename`]), the layout constants of the
-//! title band and the choice of which rows the image holds ([`filter_render_items`],
-//! [`export_mechanics`]) and of which casts ([`tank_self_cooldown_ids`]). The rasterising itself lives in the app crate.
+//! title band and the choice of which rows the image holds ([`filter_render_items`]); the
+//! rasterising itself lives in the app crate.
 
 use std::collections::HashSet;
 
 use super::simple_grid::RenderItem;
-use crate::data::mit_library::get_mit_by_id;
 use crate::domain::phases::phase_ordinal_for;
-use crate::domain::types::{
-    derive_role, instance_reaches, BossAbilityInstance, BossAbilityType, MitAffects,
-    MitigationInstance, Phase, PlayerSlot, Role,
-};
+use crate::domain::types::{BossAbilityInstance, Phase};
 use crate::util::{is_trim_whitespace, trim_whitespace};
 
 /// Maximum image dimension (width or height) the export allows, in pixels.
@@ -31,6 +27,13 @@ pub fn clamp_pixel_ratio(width: f64, height: f64, max_canvas_px: f64) -> f64 {
     let max_dim = width.max(height).max(1.0);
     let fit = (max_canvas_px / max_dim).floor();
     1.0_f64.max(2.0_f64.min(fit))
+}
+
+/// Start offsets of the tiles of `tile` pixels that cover `total` pixels (the last tile may
+/// stick out past the end). Empty for a `tile` of 0.
+pub fn tile_origins(total: u32, tile: u32) -> impl Iterator<Item = u32> {
+    let end = if tile == 0 { 0 } else { total };
+    (0..end).step_by(tile.max(1) as usize)
 }
 
 /// Strip characters illegal in file names (Windows is the strictest target) and
@@ -64,14 +67,14 @@ pub fn sanitize_filename(title: &str) -> String {
     trim_whitespace(&collapsed).to_string()
 }
 
-/// The rows an image holds: one phase (`phase_ordinal`, 1-based) or all of them, without
-/// the rows of the boss ability types in `hidden_type_ids`. A phase header stays only
+/// The rows an image holds: one phase (`phase_position`, the 1-based position in
+/// `phases`) or all of them, without the rows of the boss ability types in `hidden_type_ids`. A phase header stays only
 /// while a row of its phase does.
 pub fn filter_render_items(
     items: Vec<RenderItem>,
     boss_instances: &[BossAbilityInstance],
     phases: &[Phase],
-    phase_ordinal: Option<usize>,
+    phase_position: Option<usize>,
     hidden_type_ids: &HashSet<String>,
 ) -> Vec<RenderItem> {
     let mut kept = Vec::with_capacity(items.len());
@@ -79,11 +82,11 @@ pub fn filter_render_items(
     for item in items {
         match item {
             RenderItem::Phase { ordinal, .. } => {
-                header = phase_ordinal.is_none_or(|p| p == ordinal).then_some(item);
+                header = phase_position.is_none_or(|p| p == ordinal).then_some(item);
             }
             RenderItem::Hit { source_index, .. } => {
                 let inst = &boss_instances[source_index];
-                let in_phase = phase_ordinal
+                let in_phase = phase_position
                     .is_none_or(|p| phase_ordinal_for(inst.effect_time, phases) == Some(p));
                 if in_phase && !hidden_type_ids.contains(&inst.type_id) {
                     kept.extend(header.take());
@@ -95,63 +98,9 @@ pub fn filter_render_items(
     kept
 }
 
-/// The boss ability types the image can hide: those with a row in the phase
-/// (`phase_ordinal`) or in the whole timeline, as `(type id, name)` in order of first
-/// appearance.
-pub fn export_mechanics(
-    boss_instances: &[BossAbilityInstance],
-    boss_types: &[BossAbilityType],
-    phases: &[Phase],
-    phase_ordinal: Option<usize>,
-) -> Vec<(String, String)> {
-    let mut rows: Vec<&BossAbilityInstance> = boss_instances
-        .iter()
-        .filter(|i| {
-            phase_ordinal.is_none_or(|p| phase_ordinal_for(i.effect_time, phases) == Some(p))
-        })
-        .collect();
-    rows.sort_by(|a, b| a.effect_time.total_cmp(&b.effect_time));
-    let mut seen = HashSet::new();
-    rows.iter()
-        .filter(|i| seen.insert(i.type_id.as_str()))
-        .filter_map(|i| boss_types.iter().find(|t| t.id == i.type_id))
-        .map(|t| (t.id.clone(), t.name.clone()))
-        .collect()
-}
-
-/// The casts an image without tank cooldowns leaves out: those of tank slots that reach
-/// nobody but the tank. A cast stays when it is party-wide or a boss debuff, or when it
-/// reaches another slot of the roster (a party mitigation limited to other slots, or a
-/// targeted cast whose chosen target is not the caster). Casts of other roles, and of
-/// types that are no longer in the library, are never listed.
-pub fn tank_self_cooldown_ids(
-    roster: &[PlayerSlot],
-    mits: &[MitigationInstance],
-) -> HashSet<String> {
-    mits.iter()
-        .filter(|m| {
-            let tank = roster
-                .iter()
-                .any(|s| s.id == m.player_slot_id && derive_role(s.job) == Role::Tank);
-            let Some(ty) = get_mit_by_id(&m.type_id).filter(|_| tank) else {
-                return false;
-            };
-            match ty.affects {
-                MitAffects::BossDebuff => false,
-                MitAffects::None_ => true,
-                _ => !roster
-                    .iter()
-                    .any(|s| s.id != m.player_slot_id && instance_reaches(ty, m, &s.id)),
-            }
-        })
-        .map(|m| m.id.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::types::{Job, JobOrUnset};
     use crate::logic::simple_grid::{build_render_items, sort_rows};
 
     // ─── clamp_pixel_ratio ──────────────────────────────────────────────────
@@ -179,6 +128,28 @@ mod tests {
     #[test]
     fn never_exceeds_2_for_tiny_grids() {
         assert_eq!(clamp_pixel_ratio(10.0, 10.0, 15000.0), 2.0);
+    }
+
+    // ─── tile_origins ───────────────────────────────────────────────────────
+
+    #[test]
+    fn tiles_cover_the_whole_extent() {
+        assert_eq!(
+            tile_origins(2465, 1000).collect::<Vec<_>>(),
+            [0, 1000, 2000]
+        );
+        assert_eq!(tile_origins(1000, 1000).collect::<Vec<_>>(), [0]);
+        assert_eq!(tile_origins(600, 1000).collect::<Vec<_>>(), [0]);
+        assert_eq!(
+            tile_origins(2001, 1000).collect::<Vec<_>>(),
+            [0, 1000, 2000]
+        );
+    }
+
+    #[test]
+    fn no_tiles_for_an_empty_extent_or_tile() {
+        assert_eq!(tile_origins(0, 1000).count(), 0);
+        assert_eq!(tile_origins(500, 0).count(), 0);
     }
 
     // ─── sanitize_filename ──────────────────────────────────────────────────
@@ -221,6 +192,7 @@ mod tests {
             id: id.into(),
             start_time: start,
             name: name.into(),
+            kind: Default::default(),
         }
     }
 
@@ -236,19 +208,6 @@ mod tests {
         let phases = vec![phase("p1", 0.0, "One"), phase("p2", 60.0, "Two")];
         let items = build_render_items(&hits, &sort_rows(&hits), &phases);
         (hits, phases, items)
-    }
-
-    fn boss_type(id: &str, name: &str) -> BossAbilityType {
-        BossAbilityType {
-            id: id.into(),
-            name: name.into(),
-            base_damage: 0.0,
-            damage_type: crate::domain::types::DamageType::Magical,
-            target_pattern: crate::domain::types::TargetPattern::Raidwide,
-            boss_targetable: true,
-            tank_buster: None,
-            description: None,
-        }
     }
 
     /// `P{n}` for a header, the instance id for a row.
@@ -296,116 +255,5 @@ mod tests {
         let hide_b: HashSet<String> = ["b".to_string()].into();
         let kept = filter_render_items(items, &hits, &[], None, &hide_b);
         assert_eq!(labels(&kept, &hits), ["a1"]);
-    }
-
-    // ─── tank_self_cooldown_ids ─────────────────────────────────────────────
-
-    fn slot(id: &str, job: Job) -> PlayerSlot {
-        PlayerSlot {
-            id: id.into(),
-            job: JobOrUnset::Job(job),
-            name_label: None,
-            hp: None,
-            hp_manual: None,
-            mind: None,
-            mind_manual: None,
-            strength: None,
-            strength_manual: None,
-            first_draw: None,
-        }
-    }
-
-    fn cast(id: &str, type_id: &str, slot: &str, targets: &[&str]) -> MitigationInstance {
-        MitigationInstance {
-            id: id.into(),
-            type_id: type_id.into(),
-            player_slot_id: slot.into(),
-            target_slot_ids: targets.iter().map(|s| s.to_string()).collect(),
-            ..MitigationInstance::default()
-        }
-    }
-
-    fn hidden(roster: &[PlayerSlot], mits: &[MitigationInstance]) -> Vec<String> {
-        let mut ids: Vec<String> = tank_self_cooldown_ids(roster, mits).into_iter().collect();
-        ids.sort();
-        ids
-    }
-
-    #[test]
-    fn tank_casts_that_reach_nobody_else_are_left_out() {
-        let roster = [
-            slot("mt", Job::WAR),
-            slot("ot", Job::DRK),
-            slot("h", Job::WHM),
-        ];
-        let mits = [
-            cast("rampart", "war.rampart", "mt", &[]),
-            cast("bloodwhetting", "war.bloodwhetting", "mt", &[]),
-            cast("tbn-self", "drk.the_blackest_night", "ot", &["ot"]),
-            cast("tbn-unset", "drk.the_blackest_night", "ot", &[]),
-            cast("nf-unset", "war.nascent_flash", "mt", &[]),
-        ];
-        assert_eq!(
-            hidden(&roster, &mits),
-            [
-                "bloodwhetting",
-                "nf-unset",
-                "rampart",
-                "tbn-self",
-                "tbn-unset"
-            ]
-        );
-    }
-
-    #[test]
-    fn party_wide_debuff_and_given_casts_stay() {
-        let roster = [
-            slot("mt", Job::WAR),
-            slot("ot", Job::DRK),
-            slot("h", Job::WHM),
-        ];
-        let mits = [
-            cast("shake", "war.shake_it_off", "mt", &[]),
-            cast("reprisal", "war.reprisal", "mt", &[]),
-            cast("nf", "war.nascent_flash", "mt", &["ot"]),
-            cast("tbn-other", "drk.the_blackest_night", "ot", &["h"]),
-        ];
-        assert!(hidden(&roster, &mits).is_empty());
-    }
-
-    #[test]
-    fn party_cast_limited_to_the_tank_itself_is_left_out() {
-        let roster = [slot("mt", Job::WAR), slot("h", Job::WHM)];
-        let mut limited = cast("shake", "war.shake_it_off", "mt", &[]);
-        limited.only_slot_ids = Some(vec!["mt".into()]);
-        assert_eq!(hidden(&roster, &[limited]), ["shake"]);
-    }
-
-    #[test]
-    fn casts_of_other_roles_are_never_left_out() {
-        let roster = [slot("mt", Job::WAR), slot("h", Job::WHM)];
-        let mits = [cast("cast", "whm.aquaveil", "h", &["h"])];
-        assert!(hidden(&roster, &mits).is_empty());
-    }
-
-    #[test]
-    fn mechanics_list_types_in_order_of_first_appearance_within_the_phase() {
-        let (hits, phases, _) = fixture();
-        let types = vec![
-            boss_type("a", "Alpha"),
-            boss_type("b", "Beta"),
-            boss_type("c", "Unused"),
-        ];
-        let names = |p| -> Vec<String> {
-            export_mechanics(&hits, &types, &phases, p)
-                .into_iter()
-                .map(|(_, n)| n)
-                .collect()
-        };
-        assert_eq!(names(None), ["Alpha", "Beta"]);
-        assert_eq!(names(Some(2)), ["Alpha", "Beta"]);
-        let only_b = vec![boss("b1", "b", 10.0), boss("a2", "a", 70.0)];
-        let listed = export_mechanics(&only_b, &types, &phases, Some(1));
-        assert_eq!(listed, [("b".to_string(), "Beta".to_string())]);
     }
 }

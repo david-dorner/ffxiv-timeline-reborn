@@ -19,9 +19,13 @@ use gpui::{
 use gpui_component::scroll::ScrollableElement;
 
 use ffxiv_timeline_core::{
-    domain::types::{MitigationType, PlayerSlot},
+    domain::{
+        hit_series::flat_hits,
+        types::{MitigationType, PlayerSlot},
+    },
     logic::simple_grid_mit_picker::{
-        compute_mit_availability, picker_head, picker_parents, plan_parent_pick, PICKER_EMPTY_TEXT,
+        apply_default_lead, compute_mit_availability, picker_head, picker_parents,
+        plan_parent_pick, PICKER_EMPTY_TEXT,
     },
     state::timeline_store::MitInstanceInput,
 };
@@ -30,8 +34,8 @@ use crate::{
     app::state::AppState,
     ui::{
         focus,
+        modal::popover_header,
         shared::{MitIcon, WindowCallback},
-        text::letter_spaced_upper,
         theme::{self, rem, rgb_hex},
     },
 };
@@ -96,8 +100,9 @@ impl SimpleGridMitPicker {
         }
     }
 
-    /// Adds the mit (a parent mit is dropped back so its last auto-spawned child
-    /// lands on the clicked hit), select it and close.
+    /// Adds the mit at the default lead before the clicked hit (a parent mit is then
+    /// dropped back so its last auto-spawned child lands on the hit), selects it and
+    /// closes.
     fn pick(
         &mut self,
         mt: &'static MitigationType,
@@ -109,15 +114,44 @@ impl SimpleGridMitPicker {
             return;
         };
         let evaluation = self.state.read(cx).evaluation();
-        let hit_times: Vec<f64> = timeline
-            .boss_ability_instances
+        let hit_times: Vec<f64> = flat_hits(&timeline.boss_ability_instances)
             .iter()
             .map(|b| b.effect_time)
             .collect();
+        let offset = self.state.read(cx).app_settings().default_lead_offset_sec;
+        let cast_time = apply_default_lead(
+            self.effect_time,
+            offset,
+            mt.duration_seconds,
+            -timeline.metadata.pre_pull_duration_sec.unwrap_or(0.0),
+            &hit_times,
+            |t| {
+                compute_mit_availability(
+                    mt,
+                    &self.slot.id,
+                    t,
+                    &timeline.mitigation_instances,
+                    &evaluation.per_instance,
+                )
+                .available
+            },
+        );
+        let charge_row = if cast_time == self.effect_time {
+            charge_row
+        } else {
+            compute_mit_availability(
+                mt,
+                &self.slot.id,
+                cast_time,
+                &timeline.mitigation_instances,
+                &evaluation.per_instance,
+            )
+            .charge_row
+        };
         let plan = plan_parent_pick(
             mt,
             &self.slot.id,
-            self.effect_time,
+            cast_time,
             charge_row,
             &timeline.mitigation_instances,
             &evaluation.per_instance,
@@ -258,15 +292,14 @@ impl Render for SimpleGridMitPicker {
                             .px(rem(0.4))
                             .pt(rem(0.25))
                             .pb(rem(0.35))
-                            .text_size(rem(0.7))
-                            .line_height(theme::line_height(0.0, 0.7))
-                            .text_color(rgb_hex(theme::TEXT_MUTED))
-                            .child(letter_spaced_upper(
+                            .child(popover_header(
                                 window,
+                                "sg-picker-close",
                                 picker_head(self.effect_time),
-                                0.04,
-                                0.7,
-                                FontWeight::NORMAL,
+                                {
+                                    let on_close = self.on_close.clone();
+                                    move |window, cx| on_close(window, cx)
+                                },
                             )),
                     )
                     .child(list)

@@ -94,7 +94,7 @@ mod tests {
         };
         assert_eq!(
             import_error_message(&e, ExpectedKind::Timeline),
-            "Unsupported timeline schema version: 99. This app reads version 3."
+            "Unsupported timeline schema version: 99. This app reads version 5."
         );
     }
 

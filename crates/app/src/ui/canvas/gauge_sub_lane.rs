@@ -34,7 +34,7 @@ use ffxiv_timeline_core::{
 use super::{
     frame::{gridlines, sticky_layer, CanvasFrame, Sticky},
     lane_model::LaneModel,
-    mit_sub_lane::lethal_glow,
+    mit_sub_lane::{lethal_glow, selected_glow},
     palette::{bar, marker, z, LABEL_WIDTH},
     phase_dividers::PhaseDividers,
     pre_pull_shade::PrePullShade,
@@ -413,7 +413,10 @@ fn track(
             if !frame.is_visible(x, 4.0) {
                 continue;
             }
-            let (colour, glow) = if mark.lethal {
+            let selected = frame.is_selected_hit(mark.effect_time);
+            let (colour, glow) = if selected {
+                (p.marker_selected_ring, Some(selected_glow(&p)))
+            } else if mark.lethal {
                 (p.damage_guide_lethal, Some(lethal_glow()))
             } else {
                 (p.damage_guide, None)
@@ -423,8 +426,8 @@ fn track(
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(x))
-                    .w(px(1.0))
+                    .left(px(x - if selected { 0.5 } else { 0.0 }))
+                    .w(px(if selected { 2.0 } else { 1.0 }))
                     .bg(colour)
                     .when_some(glow, |d, g| d.shadow(vec![g])),
             );

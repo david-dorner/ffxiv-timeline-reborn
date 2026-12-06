@@ -18,15 +18,15 @@ use crate::domain::types::{BossTimelineFile, TimelineFile};
 use crate::prefs::ability_colors::{
     parse_ability_colors, serialize_ability_colors, AbilityColorConfig, ABILITY_COLORS_FILE,
 };
+use crate::prefs::app_settings::{
+    parse_app_settings, serialize_app_settings, AppSettings, APP_SETTINGS_FILE,
+    DEFAULT_APP_SETTINGS,
+};
 use crate::prefs::appearance::{
     parse_appearance, serialize_appearance, AppearancePreference, APPEARANCE_FILE,
 };
 use crate::prefs::declined_update::{
     parse_declined_update, serialize_declined_update, DeclinedUpdate, DECLINED_UPDATE_FILE,
-};
-use crate::prefs::image_export_options::{
-    parse_image_export_options, serialize_image_export_options, ImageExportOptions,
-    DEFAULT_IMAGE_EXPORT_OPTIONS, IMAGE_EXPORT_OPTIONS_FILE,
 };
 use crate::prefs::job_hp_defaults::{
     parse_job_hp_defaults, serialize_job_hp_defaults, JOB_HP_DEFAULTS_FILE,
@@ -282,11 +282,11 @@ const SHARE_OPTIONS: PersistedPreference<ShareOptions> = PersistedPreference {
     serialize: serialize_share_options,
 };
 
-const IMAGE_EXPORT_OPTIONS: PersistedPreference<ImageExportOptions> = PersistedPreference {
-    file: IMAGE_EXPORT_OPTIONS_FILE,
-    fallback: || DEFAULT_IMAGE_EXPORT_OPTIONS,
-    parse: parse_image_export_options,
-    serialize: serialize_image_export_options,
+const APP_SETTINGS: PersistedPreference<AppSettings> = PersistedPreference {
+    file: APP_SETTINGS_FILE,
+    fallback: || DEFAULT_APP_SETTINGS,
+    parse: parse_app_settings,
+    serialize: serialize_app_settings,
 };
 
 const DECLINED_UPDATE: PersistedPreference<DeclinedUpdate> = PersistedPreference {
@@ -337,15 +337,12 @@ pub fn save_share_options(app_data_dir: &Path, value: &ShareOptions) -> io::Resu
     SHARE_OPTIONS.save(app_data_dir, value)
 }
 
-pub fn load_image_export_options(app_data_dir: &Path) -> io::Result<ImageExportOptions> {
-    IMAGE_EXPORT_OPTIONS.load(app_data_dir)
+pub fn load_app_settings(app_data_dir: &Path) -> io::Result<AppSettings> {
+    APP_SETTINGS.load(app_data_dir)
 }
 
-pub fn save_image_export_options(
-    app_data_dir: &Path,
-    value: &ImageExportOptions,
-) -> io::Result<()> {
-    IMAGE_EXPORT_OPTIONS.save(app_data_dir, value)
+pub fn save_app_settings(app_data_dir: &Path, value: &AppSettings) -> io::Result<()> {
+    APP_SETTINGS.save(app_data_dir, value)
 }
 
 pub fn load_appearance(app_data_dir: &Path) -> io::Result<AppearancePreference> {
@@ -568,10 +565,7 @@ mod tests {
             load_share_options(&dir).expect("load"),
             DEFAULT_SHARE_OPTIONS
         );
-        assert_eq!(
-            load_image_export_options(&dir).expect("load"),
-            DEFAULT_IMAGE_EXPORT_OPTIONS
-        );
+        assert_eq!(load_app_settings(&dir).expect("load"), DEFAULT_APP_SETTINGS);
         assert_eq!(load_declined_update_version(&dir).expect("load"), None);
 
         let hp: JobHpDefaults = [(Job::WAR, 148_000.0)].into_iter().collect();
@@ -595,11 +589,13 @@ mod tests {
         save_share_options(&dir, &share).expect("save");
         assert_eq!(load_share_options(&dir).expect("load"), share);
 
-        let img = ImageExportOptions {
-            auto_hide_empty_rows: true,
+        let app = AppSettings {
+            pinned_boss_lane_full_height: true,
+            default_lead_offset_sec: 3.0,
+            ..DEFAULT_APP_SETTINGS
         };
-        save_image_export_options(&dir, &img).expect("save");
-        assert_eq!(load_image_export_options(&dir).expect("load"), img);
+        save_app_settings(&dir, &app).expect("save");
+        assert_eq!(load_app_settings(&dir).expect("load"), app);
 
         assert_eq!(
             load_appearance(&dir).expect("load"),
@@ -639,8 +635,8 @@ mod tests {
         assert_eq!(ABILITY_COLORS_FILE, "ability-colors.json");
         assert_eq!(MIT_LANE_LAYOUT_FILE, "mit-lane-layout.json");
         assert_eq!(SHARE_OPTIONS_FILE, "share-options.json");
-        assert_eq!(IMAGE_EXPORT_OPTIONS_FILE, "image-export-options.json");
         assert_eq!(DECLINED_UPDATE_FILE, "declined-update-version.json");
+        assert_eq!(APP_SETTINGS_FILE, "app-settings.json");
         assert_eq!(APPEARANCE_FILE, "appearance.json");
     }
 }
