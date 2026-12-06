@@ -239,6 +239,21 @@ pub fn mit_icon(mit_id: &str, size: Pixels) -> impl IntoElement {
     }
 }
 
+/// A mitigation icon cropped to its middle and clipped to a circle (see `assets`), or the
+/// plain icon when there is none. For the round modifier badges.
+pub fn round_mit_icon(mit_id: &str, size: Pixels) -> impl IntoElement {
+    let key = mit_key(mit_id);
+    if assets::exists(&format!("mits/{key}.png")) {
+        img(format!("badges/{key}.png"))
+            .size(size)
+            .flex_none()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
+    } else {
+        mit_icon(mit_id, size).into_any_element()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

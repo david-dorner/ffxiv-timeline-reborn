@@ -83,9 +83,9 @@ pub struct TimelineEditor {
     mit_inspector: Entity<MitInspectorPanel>,
     boss_inspector: Entity<BossInspectorPanel>,
     conflicts: Entity<ConflictsPanel>,
-    /// Created only while the Canvas view is selected (the other view is dropped when the selection changes).
+    /// Created on first use of the Canvas view and kept so its scroll position survives switches.
     canvas: Option<Entity<TimelineCanvas>>,
-    /// Created only while the Simple view is selected.
+    /// Created on first use of the Simple view and kept so its scroll position survives switches.
     simple: Option<Entity<SimpleTimelineGrid>>,
     resize: Option<Resize>,
     _subs: Vec<Subscription>,
@@ -309,7 +309,6 @@ impl Render for TimelineEditor {
         let view = self.state.read(cx).view().editor_view.view;
         let content: AnyElement = match view {
             EditorView::Canvas => {
-                self.simple = None;
                 let canvas = self
                     .canvas
                     .get_or_insert_with(|| cx.new(|cx| TimelineCanvas::new(window, cx)))
@@ -323,7 +322,6 @@ impl Render for TimelineEditor {
                     .into_any_element()
             }
             EditorView::Simple => {
-                self.canvas = None;
                 let simple = self
                     .simple
                     .get_or_insert_with(|| cx.new(|cx| SimpleTimelineGrid::new(window, cx)))

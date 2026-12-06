@@ -11,7 +11,8 @@ use super::share_markdown::{
     ShareSlot,
 };
 use super::simple_grid::{
-    cast_note, chip_receiver, lead_seconds, series_note, series_rows, UNUSED_MODIFIER_NOTE,
+    cast_note, chip_receiver, lead_seconds, rising_rhythm_stacks, series_note, series_rows,
+    UNUSED_MODIFIER_NOTE,
 };
 use crate::data::mit_library::get_mit_by_id;
 use crate::data::resources::resources_for_job;
@@ -182,6 +183,17 @@ pub fn build_share_input(
                     duration_sec = first_hit - m.effect_time;
                 }
                 note.push_str(UNUSED_MODIFIER_NOTE);
+            }
+            if let Some(n) = rising_rhythm_stacks(
+                m,
+                ty,
+                resolved.resolution.get(&m.id),
+                &timeline.mitigation_instances,
+            ) {
+                note.push_str(&format!(
+                    " ({n} {})",
+                    if n == 1 { "stack" } else { "stacks" }
+                ));
             }
             for name in modifiers_by_consumer
                 .get(m.id.as_str())

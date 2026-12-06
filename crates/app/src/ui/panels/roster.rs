@@ -28,7 +28,7 @@ use crate::{
     app::state::{AppState, ModalKind},
     ui::{
         anim::hover_reveal_opacity,
-        buttons::{ButtonKind, ButtonSize},
+        buttons::ButtonKind,
         controls::{AppButton, ButtonLook},
         fields::{DraftEvent, FieldLook, NumberField},
         focus::offset_outline,
@@ -734,35 +734,48 @@ impl Render for RosterPanel {
                 let disabled = move_target(i, dir, SLOTS).is_none();
                 let slot_id = slot_id.clone();
                 let label = SharedString::from(move_label(slot, dir));
-                div().when(disabled, |d| d.opacity(0.35)).child(
-                    AppButton::new(
-                        (
-                            "roster-slot-move",
-                            i * 2 + usize::from(dir == MoveDir::Right),
-                        ),
-                        ButtonLook::Kind(ButtonKind::IconButton(ButtonSize::Compact)),
-                    )
-                    .label(dir.glyph())
-                    .focus_handle(handle)
-                    .tooltip(label)
-                    .disabled(disabled)
+                let glyph = div()
+                    .id((
+                        "roster-slot-move",
+                        i * 2 + usize::from(dir == MoveDir::Right),
+                    ))
+                    .track_focus(&handle.tab_stop(!disabled))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(24.))
+                    .h(px(20.))
+                    // Each half fills the pill edge to edge, matching its inner radius (the
+                    // 22px-tall pill minus its 1px border) on the outer side only.
+                    .map(|d| match dir {
+                        MoveDir::Left => d.rounded_l(px(10.)),
+                        MoveDir::Right => d.rounded_r(px(10.)),
+                    })
+                    .text_size(px(10.))
+                    .text_color(rgb_hex(theme::TEXT_LABEL))
+                    .child(dir.glyph());
+                if disabled {
+                    return glyph.opacity(0.35);
+                }
+                glyph
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(theme::overlay_a(0.12))
+                            .text_color(rgb_hex(theme::TEXT_STRONG))
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if !disabled {
-                            this.move_slot(i, &slot_id, dir, window, cx);
-                        }
-                    })),
-                )
+                        this.move_slot(i, &slot_id, dir, window, cx);
+                    }))
             };
             let pill = div()
                 .id(("roster-reorder-pill", i))
                 .absolute()
                 .bottom(px(-10.))
                 .left(gpui::relative(0.5))
-                .ml(px(-24.))
+                .ml(px(-26.))
                 .flex()
-                .gap(px(2.))
-                .px(px(3.))
-                .py(px(1.))
+                .items_center()
                 .rounded_full()
                 .bg(badge_bg())
                 .border_1()
@@ -775,6 +788,12 @@ impl Render for RosterPanel {
                     cx.notify();
                 }))
                 .child(arrow(MoveDir::Left, left_focus))
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(12.))
+                        .bg(theme::rgba_hex(theme::ROLE_BADGE_BORDER)),
+                )
                 .child(arrow(MoveDir::Right, right_focus));
             // The pill overhangs the strip: draw it in the top layer so the editor area below
             // does not cover it.

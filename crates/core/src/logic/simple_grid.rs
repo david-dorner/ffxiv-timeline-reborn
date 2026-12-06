@@ -28,6 +28,7 @@ use super::simple_grid_placement::{
 use super::simple_grid_projection::{project_instances_to_hits, ProjectionInput};
 use super::timeline_constants::seconds_to_timecode;
 use crate::data::mit_library::get_mit_by_id;
+use crate::domain::barrier_size::{elapsed_scale_step, resolved_barrier};
 use crate::domain::cast_resolution::WindowEndCause;
 use crate::domain::effects::{effects_end, EffectSpan, SpanEnd};
 use crate::domain::evaluate_timeline::ResolvedMits;
@@ -92,6 +93,9 @@ pub struct ChipInfo {
     /// Seconds between the cast and the first hit it covers, when that is longer than
     /// the lead threshold (Home chips of casts that are not gated only).
     pub lead_sec: Option<f64>,
+    /// Rising Rhythm stacks of a barrier sized by the time since its parent
+    /// (Improvised Finish), on Home chips.
+    pub stacks: Option<u8>,
     /// Modifier casts this cast used (Zoe, Recitation, Emergency Tactics), drawn as
     /// badges on its Home chip; the modifiers have no chips of their own.
     pub modifiers: Vec<ChipModifier>,
@@ -352,6 +356,24 @@ pub fn build_chip_layout(
     )
 }
 
+/// The Rising Rhythm stacks of a cast whose barrier is sized by the time since its
+/// parent (Improvised Finish): how many steps its scale has climbed. `None` for any
+/// other cast.
+pub fn rising_rhythm_stacks(
+    inst: &MitigationInstance,
+    ty: &MitigationType,
+    resolved: Option<&crate::domain::cast_resolution::ResolvedCast>,
+    mit_instances: &[MitigationInstance],
+) -> Option<usize> {
+    let scale = resolved_barrier(ty, resolved)?.elapsed_scale.as_ref()?;
+    let parent_id = inst.parent_instance_id.as_deref()?;
+    let parent = mit_instances.iter().find(|x| x.id == parent_id)?;
+    Some(elapsed_scale_step(
+        scale,
+        (inst.effect_time - parent.effect_time).max(0.0),
+    ))
+}
+
 /// What the damage walk found out about the casts: the effects of each cast with the
 /// moment each really ended, and the casts it left out.
 #[derive(Clone, Copy, Debug)]
@@ -479,6 +501,13 @@ pub fn build_chip_layout_evaluated(
                 "{name}{}",
                 cast_note(m, ty, resolved_mits.windows.instance.get(&m.id))
             );
+            let stacks = rising_rhythm_stacks(m, ty, cast, mit_instances);
+            if let Some(n) = stacks {
+                title.push_str(&format!(
+                    " ({n} {})",
+                    if n == 1 { "stack" } else { "stacks" }
+                ));
+            }
             if unused_modifier {
                 title.push_str(UNUSED_MODIFIER_NOTE);
             }
@@ -583,6 +612,11 @@ pub fn build_chip_layout_evaluated(
                 .and_then(|threshold| {
                     lead_seconds(instance.effect_time, hit_times[home], threshold)
                 });
+            let stacks = get_mit_by_id(&instance.type_id).and_then(|ty| {
+                let cast = resolved_mits.resolution.get(&instance.id);
+                rising_rhythm_stacks(instance, ty, cast, mit_instances)
+            });
+            let stacks = stacks.map(|n| n as u8);
             let column = column_by_proj.get(&i).copied().unwrap_or(0);
             layout.column_by_id.insert(instance.id.clone(), column);
             let modifiers = modifiers_by_consumer
@@ -610,6 +644,7 @@ pub fn build_chip_layout_evaluated(
                     receiver: receiver.clone(),
                     receiver_unset: *receiver_unset && is_home,
                     lead_sec: lead_sec.filter(|_| is_home),
+                    stacks: stacks.filter(|_| is_home),
                     modifiers: if is_home {
                         modifiers.clone()
                     } else {
@@ -790,6 +825,7 @@ pub fn promote_visible_homes(
                     chip.is_home = false;
                     chip.receiver_unset = false;
                     chip.lead_sec = None;
+                    chip.stacks = None;
                     chip.modifiers.clear();
                 } else if !chip.is_home || *home_row != row {
                     let delta = hit_times[row] - hit_times[*home_row];
@@ -797,6 +833,7 @@ pub fn promote_visible_homes(
                     chip.receiver = home.receiver.clone();
                     chip.receiver_unset = home.receiver_unset;
                     chip.modifiers = home.modifiers.clone();
+                    chip.stacks = home.stacks;
                     chip.lead_sec = home.lead_sec.and_then(|l| {
                         lead_seconds(0.0, l + delta, lead_threshold_sec.unwrap_or(f64::MAX))
                     });
@@ -1319,6 +1356,7 @@ mod tests {
             receiver: None,
             receiver_unset: false,
             lead_sec: None,
+            stacks: None,
             modifiers: vec![],
         }
     }
@@ -1493,6 +1531,21 @@ mod tests {
         assert_eq!(badge_ids(&first), ["rec"]);
         let later = chip_of(&layout, 2, "adl").expect("adloquium marker");
         assert!(!later.is_home && later.modifiers.is_empty());
+    }
+
+    #[test]
+    fn an_improvised_finish_chip_carries_its_rising_rhythm_stacks() {
+        use crate::domain::types::Job;
+        let imp = mit("imp", "dnc.improvisation", "s0", 100.0, None);
+        let mut fin = mit("fin", "dnc.improvised_finish", "s0", 109.0, None);
+        fin.parent_instance_id = Some("imp".to_string());
+        let mits = [imp, fin];
+        let (slot, resolved) = resolved_for(Job::DNC, &mits);
+        let hits = [110.0];
+        let layout = build_chip_layout(&[&slot], &mits, &hits, &resolved);
+        let finish = chip_of(&layout, 0, "fin").expect("finish chip");
+        assert_eq!(finish.stacks, Some(3));
+        assert!(finish.title.ends_with("(3 stacks)"), "{}", finish.title);
     }
 
     #[test]

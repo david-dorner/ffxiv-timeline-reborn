@@ -639,9 +639,9 @@ The "Group mitigation only" filter decides per skill, and then per cast.
 | SCH | Concitation, Adloquium, Sacred Soil, Fey Illumination, Summon Seraph, Expedient, Seraphism, Protraction, Recitation, Deployment Tactics | Energy Drain, Aetherflow, Dissipation, Indomitability, Lustrate, Excogitation, Whispering Dawn, Fey Blessing, Fey Union, Emergency Tactics |
 | AST | Helios Conjunction, Aspected Benefic, Celestial Opposition, Collective Unconscious, Neutral Sect, Macrocosmos | Draw, The Spire, The Bole, The Arrow, The Ewer, Earthly Star, Horoscope, Exaltation, Celestial Intersection, Essential Dignity, Helios |
 | SGE | Eukrasian Prognosis II, Eukrasian Diagnosis, Physis II, Kerachole, Holos, Panhaima, Philosophia, Zoe | Rhizomata, Pepsis, Haima, Pneuma, Ixochole, Taurochole, Krasis, Druochole |
-| MNK | Feint, Riddle of Earth, Mantra | |
+| MNK | Feint, Mantra | Riddle of Earth |
 | DRG, SAM, RPR, VPR | Feint | Tengentsu (SAM), Arcane Crest (RPR) |
-| NIN | Feint, Shade Shift | |
+| NIN | Feint | Shade Shift |
 | BRD | Troubadour, Nature's Minne | |
 | MCH | Tactician, Dismantle | |
 | DNC | Shield Samba, Improvisation | |

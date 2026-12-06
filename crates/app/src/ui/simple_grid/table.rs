@@ -302,6 +302,35 @@ fn chip_lead_badge(chip: &ChipInfo, size: gpui::Pixels) -> Option<AnyElement> {
     )
 }
 
+/// What a Home chip with Rising Rhythm stacks carries on its bottom-right corner
+/// (Improvised Finish): the stack count.
+fn chip_stacks_badge(chip: &ChipInfo, size: gpui::Pixels) -> Option<AnyElement> {
+    let edge: f32 = f32::from(size);
+    let stacks = chip.stacks?;
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-1.0))
+                    .bottom(px(-1.0))
+                    .px(px(2.0))
+                    .rounded(px(2.0))
+                    .bg(rgb_hex(theme::BG_APP))
+                    .text_color(rgb_hex(theme::TEXT_STRONG))
+                    .text_size(px((edge * 0.4).clamp(8.0, 11.0)))
+                    .line_height(gpui::relative(1.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(stacks.to_string()),
+            )
+            .into_any_element(),
+    )
+}
+
 /// Smallest icon size that still gets modifier badges: the toolbar's minimum, so every
 /// icon size shows them.
 const MODIFIER_BADGE_MIN_ICON: f32 = 16.0;
@@ -309,8 +338,6 @@ const MODIFIER_BADGE_MIN_ICON: f32 = 16.0;
 const BADGE_GAP: f32 = 2.0;
 /// Width of the ring around a modifier badge.
 const BADGE_RING: f32 = 1.5;
-/// How much larger than the ring's inside a modifier badge's icon is drawn (and cropped).
-const BADGE_ART_ZOOM: f32 = 1.25;
 
 /// Diameter of a modifier badge (Zoe, Recitation, ...) beside a chip's icon of `edge` px.
 fn modifier_badge_d(edge: f32) -> f32 {
@@ -365,21 +392,20 @@ fn chip_side_badges(
                 .find(|name| crate::assets::exists(&format!("mits/{}.png", icon_key(name))))
                 .or(m.icon_candidates.last())
                 .map_or(m.name.as_str(), String::as_str);
+            // The art is pre-cropped to a circle, so no square corners show inside the ring.
             let el = div()
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .size(px(d))
-                .overflow_hidden()
                 .rounded_full()
                 .border(px(BADGE_RING))
                 .border_color(rgb_hex(theme::TEXT_STRONG))
                 .bg(rgb_hex(theme::BG_APP))
-                // The art is cropped to its middle so it sits centred in the ring.
-                .child(crate::ui::icons::mit_icon(
+                .child(crate::ui::icons::round_mit_icon(
                     icon_name,
-                    px((d - 2.0 * BADGE_RING) * BADGE_ART_ZOOM),
+                    px(d - 2.0 * BADGE_RING),
                 ));
             let Some(on_select) = on_select else {
                 out.push(el.into_any_element());
@@ -1395,7 +1421,12 @@ impl Body<'_> {
                     .flex_none()
                     .size(size)
                     .child(icon)
-                    .children(chip.is_home.then(|| chip_lead_badge(chip, size)).flatten()),
+                    .children(chip.is_home.then(|| chip_lead_badge(chip, size)).flatten())
+                    .children(
+                        chip.is_home
+                            .then(|| chip_stacks_badge(chip, size))
+                            .flatten(),
+                    ),
             )
             .children(chip_side_badges(
                 chip,

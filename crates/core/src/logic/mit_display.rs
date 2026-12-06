@@ -51,7 +51,7 @@ fn is_own_group_mitigation(ty: &MitigationType) -> bool {
 
 /// Types that count as group mitigation although they only heal, buff healing or
 /// modify another cast.
-const ALSO_GROUP: [&str; 13] = [
+const ALSO_GROUP: [&str; 11] = [
     "whm.asylum",
     "whm.liturgy_of_the_bell",
     "ast.celestial_opposition",
@@ -62,8 +62,6 @@ const ALSO_GROUP: [&str; 13] = [
     "sch.protraction",
     "sch.recitation",
     "mnk.mantra",
-    "mnk.riddle_of_earth",
-    "nin.shade_shift",
     "brd.natures_minne",
 ];
 
@@ -367,6 +365,8 @@ mod tests {
             "Holmgang",
             "Tengentsu",
             "Manaward",
+            "Riddle of Earth",
+            "Shade Shift",
             "Draw",
             "Intervention",
             "Aquaveil",
@@ -391,7 +391,7 @@ mod tests {
             .iter()
             .filter(|t| is_group_mitigation(t))
             .count();
-        assert_eq!(count, 79);
+        assert_eq!(count, 77);
     }
 
     #[test]
@@ -586,9 +586,9 @@ mod tests {
                     "Zoe",
                 ],
             ),
-            (Job::MNK, &["Feint", "Riddle of Earth", "Mantra"]),
+            (Job::MNK, &["Feint", "Mantra"]),
             (Job::DRG, &["Feint"]),
-            (Job::NIN, &["Feint", "Shade Shift"]),
+            (Job::NIN, &["Feint"]),
             (Job::SAM, &["Feint"]),
             (Job::RPR, &["Feint"]),
             (Job::VPR, &["Feint"]),
