@@ -17,9 +17,9 @@
 # Fails when the app exits early, the screenshot is blank or the exported
 # image is missing. Environment: SMOKE_WAIT seconds to let the window draw
 # (default 12).
-set -euo pipefail
 # Each subshell sets its own display variables on purpose.
 # shellcheck disable=SC2030,SC2031
+set -euo pipefail
 
 prog="$1"; shot="$2"; fixture="${3:-}"
 wait_s="${SMOKE_WAIT:-12}"
