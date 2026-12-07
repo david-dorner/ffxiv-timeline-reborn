@@ -223,12 +223,18 @@ jobs:
       - name: TEMP diagnose blank screen
         continue-on-error: true
         run: |
-          i=0
-          for cand in MESA_VK_WSI_DEBUG=sw MESA_VK_WSI_DEBUG=sw,noshm MESA_VK_WSI_DEBUG=linear MESA_VK_WSI_DEBUG=buffer LP_NUM_THREADS=1 WGPU_BACKEND=vulkan; do
-            i=$((i+1))
-            echo "=== $cand"
-            env "$cand" bash scripts/smoke-linux.sh "dist/FFXIV-Timeline_${VERSION}_${{ matrix.arch }}.AppImage" "shots/diag$i-${{ matrix.arch }}.png" crates/core/tests/fixtures/v2_sample_plan.fftl 2>&1 | grep -E "colours|blank" || true
-          done
+          sudo apt-get install -y --no-install-recommends mesa-utils >/dev/null
+          cat > "$RUNNER_TEMP/cube.sh" <<'EOS'
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          (vkcube --c 300 >/dev/null 2>&1 &)
+          sleep 5
+          import -window root "$1"
+          EOS
+          xvfb-run -a -s "-screen 0 800x600x24" bash "$RUNNER_TEMP/cube.sh" "shots/diag-vkcube-${{ matrix.arch }}.png" || true
+          identify -format 'vkcube %k colours
+' "shots/diag-vkcube-${{ matrix.arch }}.png" || true
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          SMOKE_SCREEN=1600x1000x24+32 bash scripts/smoke-linux.sh "dist/FFXIV-Timeline_${VERSION}_${{ matrix.arch }}.AppImage" "shots/diag32-${{ matrix.arch }}.png" crates/core/tests/fixtures/v2_sample_plan.fftl 2>&1 | grep -E "colours|blank" || true
 
       - name: Start the AppImage on a virtual screen and take a screenshot
         run: bash scripts/smoke-linux.sh "dist/FFXIV-Timeline_${VERSION}_${{ matrix.arch }}.AppImage" shots/linux-${{ matrix.arch }}.png crates/core/tests/fixtures/v2_sample_plan.fftl

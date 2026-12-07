@@ -62,7 +62,7 @@ chmod +x "$inner"
 icd="$(find /usr/share/vulkan/icd.d -name "lvp_icd*.json" 2>/dev/null | head -n 1)"
 [ -z "$icd" ] || export VK_ICD_FILENAMES="$icd"
 unset WAYLAND_DISPLAY
-xvfb-run -a -s "-screen 0 1600x1000x24" "$inner"
+xvfb-run -a -s "-screen 0 ${SMOKE_SCREEN:-1600x1000x24}" "$inner"
 
 [ -s "$base-export.png" ] || { echo "Save as PNG wrote no image" >&2; tail -n 40 "$work/app.log" >&2 || true; exit 1; }
 
