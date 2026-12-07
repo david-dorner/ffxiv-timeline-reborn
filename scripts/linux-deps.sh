@@ -17,7 +17,7 @@ packages=(
 )
 if [ "${1:-}" = smoke ]; then
   # lavapipe is the software Vulkan driver of Mesa
-  packages+=(xvfb xauth x11-utils vulkan-tools xdotool imagemagick mesa-vulkan-drivers libfuse2 desktop-file-utils)
+  packages+=(xvfb xauth xdotool imagemagick sway grim mesa-vulkan-drivers libfuse2 desktop-file-utils)
 fi
 
 $sudo apt-get update
