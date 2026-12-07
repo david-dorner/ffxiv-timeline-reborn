@@ -71,6 +71,103 @@ fn log(line: &str) {
     }
 }
 
+/// Linux: rfd only has the xdg-desktop-portal backend (with a zenity fallback) and reports a
+/// backend that cannot show a dialog solely as an error record through `log`, answering
+/// `None` just like a cancelled dialog. This watches for that record so the app can tell
+/// the user that a file-chooser portal is missing.
+#[cfg(target_os = "linux")]
+mod portal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use gpui::{App, AsyncApp};
+
+    /// Set when the last file dialog could not be shown at all.
+    static FAILED: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        /// The handle the notice is raised through (set on the main thread, where the
+        /// dialog futures run).
+        static HANDLE: std::cell::RefCell<Option<AsyncApp>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct Watcher;
+
+    impl log::Log for Watcher {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() == log::Level::Error && metadata.target().starts_with("rfd")
+        }
+
+        fn log(&self, record: &log::Record) {
+            // The final failure of a pick or save is the zenity fallback failing too.
+            if self.enabled(record.metadata()) && record.args().to_string().contains("zenity") {
+                FAILED.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Starts watching the dialog backend; `cx` is where the notice is shown.
+    pub fn install(cx: &App) {
+        HANDLE.with(|h| *h.borrow_mut() = Some(cx.to_async()));
+        // Another logger may already be installed; then failures simply go unnoticed.
+        if log::set_logger(&Watcher).is_ok() {
+            log::set_max_level(log::LevelFilter::Error);
+        }
+    }
+
+    pub fn reset() {
+        FAILED.store(false, Ordering::SeqCst);
+    }
+
+    /// After a dialog answered nothing: tells the user when the backend was the reason.
+    pub fn report_if_failed() {
+        if !FAILED.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let Some(cx) = HANDLE.with(|h| h.borrow().clone()) else {
+            return;
+        };
+        cx.update(|cx| {
+            let lines = vec![
+                "No file dialog could be opened".to_string(),
+                concat!(
+                    "A desktop file-chooser portal is required: install xdg-desktop-portal ",
+                    "together with a GTK or KDE backend (xdg-desktop-portal-gtk or ",
+                    "xdg-desktop-portal-kde) and make sure it is running."
+                )
+                .to_string(),
+            ];
+            crate::app::state::AppState::get(cx)
+                .update(cx, |s, cx| s.set_upgrade_notice(Some(lines), cx));
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod portal {
+    use gpui::App;
+
+    pub fn install(_cx: &App) {}
+    pub fn reset() {}
+    pub fn report_if_failed() {}
+}
+
+/// Starts watching for a dialog backend that cannot show file dialogs (Linux only).
+pub fn watch_backend(cx: &gpui::App) {
+    portal::install(cx);
+}
+
+/// Awaits a native file dialog; an answer of `None` for a missing backend raises the notice.
+async fn run_file_dialog(dialog: impl Future<Output = Option<rfd::FileHandle>>) -> Option<PathBuf> {
+    portal::reset();
+    let picked = dialog.await.map(|h| h.path().to_path_buf());
+    if picked.is_none() {
+        portal::report_if_failed();
+    }
+    picked
+}
+
 /// Single-file open dialog restricted to `filter`: the picked file, or `None` when
 /// cancelled.
 pub fn pick_file(
@@ -89,7 +186,7 @@ pub fn pick_file(
     });
     async move {
         match native {
-            Some(dialog) => dialog.await.map(|h| h.path().to_path_buf()),
+            Some(dialog) => run_file_dialog(dialog).await,
             None => script.and_then(|s| s.path),
         }
     }
@@ -118,7 +215,7 @@ pub fn save_file(
     });
     async move {
         match native {
-            Some(dialog) => dialog.await.map(|h| h.path().to_path_buf()),
+            Some(dialog) => run_file_dialog(dialog).await,
             None => script.and_then(|s| s.path),
         }
     }

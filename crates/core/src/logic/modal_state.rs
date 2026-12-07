@@ -58,6 +58,14 @@ pub enum UpdateStatus {
     Error,
 }
 
+/// Whether the update popup may appear: at most once per installed version. `shown_for`
+/// is the installed version the popup last appeared for (`None` if never), `running` the
+/// version running now. A newer release found later on the same installed version does
+/// not pop up again; after an upgrade `running` differs and the popup is due once more.
+pub fn update_popup_due(shown_for: Option<&str>, running: &str) -> bool {
+    shown_for != Some(running)
+}
+
 /// Update Notice state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdateNoticeState {
@@ -77,9 +85,16 @@ impl UpdateNoticeState {
 
     /// Once a pending update is found: store it,
     /// and open the Notice only when it is not the version the user already declined
-    /// (`declined !== pending.version`). Otherwise only the menu-bar button shows.
-    pub fn found_update(&mut self, pending: PendingUpdate, declined: Option<&str>) {
-        let open = declined != Some(pending.version.as_str());
+    /// (`declined !== pending.version`) and the popup is still due for the installed
+    /// version (`popup_due`, see [`update_popup_due`]). Otherwise only the menu-bar
+    /// button shows.
+    pub fn found_update(
+        &mut self,
+        pending: PendingUpdate,
+        declined: Option<&str>,
+        popup_due: bool,
+    ) {
+        let open = popup_due && declined != Some(pending.version.as_str());
         self.set_pending(pending);
         if open {
             self.open();
@@ -213,19 +228,37 @@ mod tests {
     #[test]
     fn found_update_opens_the_notice_unless_that_version_was_declined() {
         let mut s = UpdateNoticeState::default();
-        s.found_update(pending(), None);
+        s.found_update(pending(), None, true);
         assert!(s.is_open && s.pending.is_some());
 
         let mut s = UpdateNoticeState::default();
-        s.found_update(pending(), Some("1.2.0"));
+        s.found_update(pending(), Some("1.2.0"), true);
         assert!(s.is_open);
 
         // Declined this exact version: pending is stored (menu-bar button) but the
         // Notice stays closed.
         let mut s = UpdateNoticeState::default();
-        s.found_update(pending(), Some("1.3.0"));
+        s.found_update(pending(), Some("1.3.0"), true);
         assert!(!s.is_open);
         assert_eq!(s.pending, Some(pending()));
+    }
+
+    #[test]
+    fn found_update_stays_closed_when_the_popup_was_already_shown() {
+        let mut s = UpdateNoticeState::default();
+        s.found_update(pending(), None, false);
+        assert!(!s.is_open);
+        assert_eq!(s.pending, Some(pending()));
+    }
+
+    #[test]
+    fn the_update_popup_is_due_once_per_installed_version() {
+        // First run: never shown.
+        assert!(update_popup_due(None, "2.1.1"));
+        // Second launch (or a newer release found later) on the same installed version.
+        assert!(!update_popup_due(Some("2.1.1"), "2.1.1"));
+        // After upgrading, the running version differs from the stored one.
+        assert!(update_popup_due(Some("2.1.1"), "2.2.0"));
     }
 
     #[test]

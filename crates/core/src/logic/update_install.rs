@@ -5,7 +5,10 @@
 //! The installer is trusted only after [`verify_installer`] accepts it: the signature is
 //! base64 of the installer's `.minisig` file, made with the key embedded in the app
 //! ([`UPDATER_PUBLIC_KEY`](super::update_check::UPDATER_PUBLIC_KEY)), and its trusted comment
-//! names the installer file of the version being installed.
+//! names the installer file of the version being installed on this platform.
+//!
+//! On Linux an AppImage updates itself in place ([`appimage_update_decision`],
+//! [`appimage_staging_name`]); every other Linux copy only gets the notice.
 
 use std::{
     fmt,
@@ -16,6 +19,8 @@ use std::{
 
 use base64::Engine as _;
 use minisign_verify::{PublicKey, Signature};
+
+use super::update_check::{expected_asset_name, UPDATE_PLATFORM};
 
 /// A download larger than this is refused (the real installer is about 10 MB).
 pub const MAX_INSTALLER_BYTES: u64 = 200 * 1024 * 1024;
@@ -82,17 +87,29 @@ impl UpdateError {
     }
 }
 
-/// The file name the trusted comment of a signature must carry for this version.
-fn signed_file_entry(version: &str) -> String {
-    format!("file:FFXIV-Timeline_{version}_x64-setup.exe")
+/// The trusted-comment entry a signature must carry for this platform and version, `None` for
+/// an unknown platform.
+fn signed_file_entry(platform: &str, version: &str) -> Option<String> {
+    expected_asset_name(platform, version).map(|name| format!("file:{name}"))
 }
 
-/// Checks that `path` is the installer of `version`, signed with the key `public_key` (the
-/// base64 key line of a minisign `.pub` file). `signature_b64` is the manifest's signature
-/// field: base64 of the complete `.minisig` text.
+/// Checks that `path` is the update asset of `version` for this build's platform, signed with
+/// the key `public_key` (the base64 key line of a minisign `.pub` file). `signature_b64` is the
+/// manifest's signature field: base64 of the complete `.minisig` text.
 pub fn verify_installer(
     path: &Path,
     signature_b64: &str,
+    version: &str,
+    public_key: &str,
+) -> Result<(), UpdateError> {
+    verify_installer_for(path, signature_b64, UPDATE_PLATFORM, version, public_key)
+}
+
+/// [`verify_installer`] for an explicit platform key.
+pub fn verify_installer_for(
+    path: &Path,
+    signature_b64: &str,
+    platform: &str,
     version: &str,
     public_key: &str,
 ) -> Result<(), UpdateError> {
@@ -103,7 +120,7 @@ pub fn verify_installer(
     let signature = Signature::decode(text).map_err(|_| UpdateError::BadSignature)?;
     // The trusted comment is covered by the signature; it names the file, which ties the
     // signature to this version and stops an old signed installer being replayed as a new one.
-    let expected = signed_file_entry(version);
+    let expected = signed_file_entry(platform, version).ok_or(UpdateError::BadSignature)?;
     if !signature
         .trusted_comment()
         .split('\t')
@@ -253,6 +270,40 @@ pub fn is_installed_copy(exe_path: &str, uninstall_string: &str) -> bool {
         .is_some_and(|(dir, _)| dir == installed)
 }
 
+/// How an AppImage copy is updated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppImageUpdate {
+    /// Replace this file in place.
+    Replace(PathBuf),
+    /// This copy cannot replace itself: show the notice and open the release page.
+    ReleasePage,
+}
+
+/// Decides how a Linux copy is updated from the `APPIMAGE` environment value (the path of the
+/// running AppImage file, unset for a tar.gz or development copy) and whether its directory
+/// accepts a new file next to it (the download is renamed over the old file, which needs that).
+pub fn appimage_update_decision(appimage: Option<&str>, dir_writable: bool) -> AppImageUpdate {
+    let Some(appimage) = appimage.filter(|p| !p.is_empty()) else {
+        return AppImageUpdate::ReleasePage;
+    };
+    // Unix paths only: an absolute one with a file name after the last separator.
+    let named = appimage
+        .rsplit_once('/')
+        .is_some_and(|(_, name)| !name.is_empty());
+    if !appimage.starts_with('/') || !named || !dir_writable {
+        return AppImageUpdate::ReleasePage;
+    }
+    AppImageUpdate::Replace(PathBuf::from(appimage))
+}
+
+/// The name the new AppImage is saved under in the directory of `appimage` before it replaces
+/// it: hidden, tied to the current file name, the same for every attempt so a crashed one is
+/// overwritten by the next.
+pub fn appimage_staging_name(appimage: &Path) -> Option<String> {
+    let name = appimage.file_name()?.to_str()?;
+    Some(format!(".{name}.update"))
+}
+
 /// A download progress report for the Update Notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DownloadProgress {
@@ -299,6 +350,17 @@ mod tests {
     /// The public key of minisign upstream (what the retired updater trusted).
     const OTHER_KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
 
+    /// A throwaway key made for these tests; nothing it signs is trusted anywhere else.
+    const TEST_KEY: &str = "RWQY8G+TohpgORGld4+SSeI+DwNcvFfCvUSzIdMi6dYuyWFAUwuPLhKH";
+    /// `VECTOR_MESSAGE` signed with the test key, trusted comment naming `FFXIV-Timeline_9.9.9_x64-setup.exe`.
+    const SIG_WIN_X64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRocm93YXdheSB0ZXN0IGtleQpSVVFZOEcrVG9ocGdPZFJzbEo1N01zM05NN3ZWV0hNdDV4bXEyUzI3cnVDbzRHZkpoWDNoVCtLTlFib09YNDBsZG1wREJOWGNVS2I5Um5LUFN1bEljeFhOVzNKRFRiWEUvUW89CnRydXN0ZWQgY29tbWVudDogdGltZXN0YW1wOjE3OTYzOTYwMjUJZmlsZTpGRlhJVi1UaW1lbGluZV85LjkuOV94NjQtc2V0dXAuZXhlCWhhc2hlZAp1c2pWeWJFNThTZWNCcXBERTFoWWQ5WHVNbmZ5aExmM3liR2pENFZabFdtRFAwL29nemMxT2Y2OFZZUVV0aGtuaSthdU0zQjlpRWJKWjgzanc5SEdEUT09Cg==";
+    /// `VECTOR_MESSAGE` signed with the test key, trusted comment naming `FFXIV-Timeline_9.9.9_arm64-setup.exe`.
+    const SIG_WIN_ARM64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRocm93YXdheSB0ZXN0IGtleQpSVVFZOEcrVG9ocGdPZFJzbEo1N01zM05NN3ZWV0hNdDV4bXEyUzI3cnVDbzRHZkpoWDNoVCtLTlFib09YNDBsZG1wREJOWGNVS2I5Um5LUFN1bEljeFhOVzNKRFRiWEUvUW89CnRydXN0ZWQgY29tbWVudDogdGltZXN0YW1wOjE3OTYzOTYwMjUJZmlsZTpGRlhJVi1UaW1lbGluZV85LjkuOV9hcm02NC1zZXR1cC5leGUJaGFzaGVkCm8xbzJCZ01mdnNJaWVtbTc2a1UvNWxPRnM5TE8yT0xZdHVacnFHK2VvWkF1R25ZV0ZIb3pYQ0g0MEVTN05QdkZ4UVkvS1NsL1lLUWYvSFYva0JpcEJ3PT0K";
+    /// `VECTOR_MESSAGE` signed with the test key, trusted comment naming `FFXIV-Timeline_9.9.9_x86_64.AppImage`.
+    const SIG_LINUX_X64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRocm93YXdheSB0ZXN0IGtleQpSVVFZOEcrVG9ocGdPZFJzbEo1N01zM05NN3ZWV0hNdDV4bXEyUzI3cnVDbzRHZkpoWDNoVCtLTlFib09YNDBsZG1wREJOWGNVS2I5Um5LUFN1bEljeFhOVzNKRFRiWEUvUW89CnRydXN0ZWQgY29tbWVudDogdGltZXN0YW1wOjE3OTYzOTYwMjUJZmlsZTpGRlhJVi1UaW1lbGluZV85LjkuOV94ODZfNjQuQXBwSW1hZ2UJaGFzaGVkCmEzTzRqS05PMUtTN1J2QzUzVHQyeldIWTV5c1BoN0grY3ZYRGEyNnA1cENQM3l0UW1MdkJ0QzQyTXhMVmlMcFVVMEpSTGN1dkZtN1ZiWHNFNGE4TkN3PT0K";
+    /// `VECTOR_MESSAGE` signed with the test key, trusted comment naming `FFXIV-Timeline_9.9.9_aarch64.AppImage`.
+    const SIG_LINUX_ARM64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRocm93YXdheSB0ZXN0IGtleQpSVVFZOEcrVG9ocGdPZFJzbEo1N01zM05NN3ZWV0hNdDV4bXEyUzI3cnVDbzRHZkpoWDNoVCtLTlFib09YNDBsZG1wREJOWGNVS2I5Um5LUFN1bEljeFhOVzNKRFRiWEUvUW89CnRydXN0ZWQgY29tbWVudDogdGltZXN0YW1wOjE3OTYzOTYwMjUJZmlsZTpGRlhJVi1UaW1lbGluZV85LjkuOV9hYXJjaDY0LkFwcEltYWdlCWhhc2hlZAp3TDk5UjExNmdTQzJCR3lDbkJnMS9QNGNrMmJDWVEzR3JiYTNxSDV6ZUwvajVvQ3JNZGRwV1ZEU2pxUDlqU1BOajZZY1J0TmIxaVVRd0RwMGQwOFZEQT09Cg==";
+
     fn write_message(dir: &Path, bytes: &[u8]) -> PathBuf {
         let path = dir.join("installer.exe");
         std::fs::write(&path, bytes).unwrap();
@@ -309,7 +371,14 @@ mod tests {
     fn the_production_key_verifies_the_signed_vector() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_message(dir.path(), VECTOR_MESSAGE);
-        verify_installer(&path, VECTOR_SIGNATURE, "9.9.9", UPDATER_PUBLIC_KEY).unwrap();
+        verify_installer_for(
+            &path,
+            VECTOR_SIGNATURE,
+            "windows-x86_64",
+            "9.9.9",
+            UPDATER_PUBLIC_KEY,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -318,7 +387,13 @@ mod tests {
         let mut bytes = VECTOR_MESSAGE.to_vec();
         bytes[3] ^= 1;
         let path = write_message(dir.path(), &bytes);
-        let result = verify_installer(&path, VECTOR_SIGNATURE, "9.9.9", UPDATER_PUBLIC_KEY);
+        let result = verify_installer_for(
+            &path,
+            VECTOR_SIGNATURE,
+            "windows-x86_64",
+            "9.9.9",
+            UPDATER_PUBLIC_KEY,
+        );
         assert!(matches!(result, Err(UpdateError::BadSignature)));
     }
 
@@ -327,14 +402,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_message(dir.path(), &VECTOR_MESSAGE[..20]);
         assert!(matches!(
-            verify_installer(&path, VECTOR_SIGNATURE, "9.9.9", UPDATER_PUBLIC_KEY),
+            verify_installer_for(
+                &path,
+                VECTOR_SIGNATURE,
+                "windows-x86_64",
+                "9.9.9",
+                UPDATER_PUBLIC_KEY
+            ),
             Err(UpdateError::BadSignature)
         ));
         let mut longer = VECTOR_MESSAGE.to_vec();
         longer.push(b'!');
         let path = write_message(dir.path(), &longer);
         assert!(matches!(
-            verify_installer(&path, VECTOR_SIGNATURE, "9.9.9", UPDATER_PUBLIC_KEY),
+            verify_installer_for(
+                &path,
+                VECTOR_SIGNATURE,
+                "windows-x86_64",
+                "9.9.9",
+                UPDATER_PUBLIC_KEY
+            ),
             Err(UpdateError::BadSignature)
         ));
     }
@@ -343,7 +430,13 @@ mod tests {
     fn another_key_fails_verification() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_message(dir.path(), VECTOR_MESSAGE);
-        let result = verify_installer(&path, VECTOR_SIGNATURE, "9.9.9", OTHER_KEY);
+        let result = verify_installer_for(
+            &path,
+            VECTOR_SIGNATURE,
+            "windows-x86_64",
+            "9.9.9",
+            OTHER_KEY,
+        );
         assert!(matches!(result, Err(UpdateError::BadSignature)));
     }
 
@@ -352,7 +445,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_message(dir.path(), VECTOR_MESSAGE);
         for version in ["9.9.8", "1.3.0", "9.9.9-rc.1", ""] {
-            let result = verify_installer(&path, VECTOR_SIGNATURE, version, UPDATER_PUBLIC_KEY);
+            let result = verify_installer_for(
+                &path,
+                VECTOR_SIGNATURE,
+                "windows-x86_64",
+                version,
+                UPDATER_PUBLIC_KEY,
+            );
             assert!(
                 matches!(result, Err(UpdateError::BadSignature)),
                 "version {version:?}"
@@ -372,22 +471,35 @@ mod tests {
             &b64.encode("not a minisig file"),
             &b64.encode([0xff, 0xfe, 0x00]),
         ] {
-            let result = verify_installer(&path, signature, "9.9.9", UPDATER_PUBLIC_KEY);
+            let result = verify_installer_for(
+                &path,
+                signature,
+                "windows-x86_64",
+                "9.9.9",
+                UPDATER_PUBLIC_KEY,
+            );
             assert!(
                 matches!(result, Err(UpdateError::BadSignature)),
                 "signature {signature:?}"
             );
         }
-        let result = verify_installer(&path, VECTOR_SIGNATURE, "9.9.9", "not a key");
+        let result = verify_installer_for(
+            &path,
+            VECTOR_SIGNATURE,
+            "windows-x86_64",
+            "9.9.9",
+            "not a key",
+        );
         assert!(matches!(result, Err(UpdateError::BadSignature)));
     }
 
     #[test]
     fn a_missing_file_is_an_io_error_not_a_pass() {
         let dir = tempfile::tempdir().unwrap();
-        let result = verify_installer(
+        let result = verify_installer_for(
             &dir.path().join("missing.exe"),
             VECTOR_SIGNATURE,
+            "windows-x86_64",
             "9.9.9",
             UPDATER_PUBLIC_KEY,
         );
@@ -510,7 +622,13 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        let result = verify_installer(&path, VECTOR_SIGNATURE, "9.9.9", UPDATER_PUBLIC_KEY);
+        let result = verify_installer_for(
+            &path,
+            VECTOR_SIGNATURE,
+            "windows-x86_64",
+            "9.9.9",
+            UPDATER_PUBLIC_KEY,
+        );
         assert!(matches!(result, Err(UpdateError::BadSignature)));
     }
 
@@ -607,6 +725,114 @@ mod tests {
             total: Some(0),
         };
         assert_eq!(zero.fraction(), None);
+    }
+
+    const PLATFORM_VECTORS: [(&str, &str); 4] = [
+        ("windows-x86_64", SIG_WIN_X64),
+        ("windows-aarch64", SIG_WIN_ARM64),
+        ("linux-x86_64", SIG_LINUX_X64),
+        ("linux-aarch64", SIG_LINUX_ARM64),
+    ];
+
+    #[test]
+    fn every_platform_accepts_only_its_own_signed_asset_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_message(dir.path(), VECTOR_MESSAGE);
+        for (platform, signature) in PLATFORM_VECTORS {
+            verify_installer_for(&path, signature, platform, "9.9.9", TEST_KEY)
+                .unwrap_or_else(|e| panic!("{platform}: {e}"));
+            // The trusted comment names one file: no other platform, version or key matches.
+            for (other, _) in PLATFORM_VECTORS.iter().filter(|(p, _)| *p != platform) {
+                let result = verify_installer_for(&path, signature, other, "9.9.9", TEST_KEY);
+                assert!(
+                    matches!(result, Err(UpdateError::BadSignature)),
+                    "{platform} signature accepted as {other}"
+                );
+            }
+            let result = verify_installer_for(&path, signature, platform, "9.9.8", TEST_KEY);
+            assert!(matches!(result, Err(UpdateError::BadSignature)));
+            let result =
+                verify_installer_for(&path, signature, platform, "9.9.9", UPDATER_PUBLIC_KEY);
+            assert!(
+                matches!(result, Err(UpdateError::BadSignature)),
+                "{platform}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_platform_never_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_message(dir.path(), VECTOR_MESSAGE);
+        let result =
+            verify_installer_for(&path, SIG_LINUX_X64, "freebsd-x86_64", "9.9.9", TEST_KEY);
+        assert!(matches!(result, Err(UpdateError::BadSignature)));
+    }
+
+    #[test]
+    fn a_tampered_linux_asset_fails_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = VECTOR_MESSAGE.to_vec();
+        bytes[0] ^= 1;
+        let path = write_message(dir.path(), &bytes);
+        let result = verify_installer_for(&path, SIG_LINUX_X64, "linux-x86_64", "9.9.9", TEST_KEY);
+        assert!(matches!(result, Err(UpdateError::BadSignature)));
+    }
+
+    #[test]
+    fn the_installer_check_uses_this_builds_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_message(dir.path(), VECTOR_MESSAGE);
+        let (_, signature) = PLATFORM_VECTORS
+            .iter()
+            .find(|(p, _)| *p == UPDATE_PLATFORM)
+            .unwrap();
+        verify_installer(&path, signature, "9.9.9", TEST_KEY).unwrap();
+    }
+
+    #[test]
+    fn an_appimage_with_a_writable_directory_replaces_itself() {
+        assert_eq!(
+            appimage_update_decision(Some("/home/me/Apps/FFXIV-Timeline.AppImage"), true),
+            AppImageUpdate::Replace(PathBuf::from("/home/me/Apps/FFXIV-Timeline.AppImage"))
+        );
+        // A renamed file is still the running AppImage.
+        assert_eq!(
+            appimage_update_decision(Some("/opt/Timeline App"), true),
+            AppImageUpdate::Replace(PathBuf::from("/opt/Timeline App"))
+        );
+    }
+
+    #[test]
+    fn everything_else_gets_the_release_page() {
+        let page = AppImageUpdate::ReleasePage;
+        // Not started from an AppImage (tar.gz, development build).
+        assert_eq!(appimage_update_decision(None, true), page);
+        assert_eq!(appimage_update_decision(Some(""), true), page);
+        assert_eq!(appimage_update_decision(Some("   "), true), page);
+        // The value is taken verbatim, never trimmed into a different path.
+        assert_eq!(
+            appimage_update_decision(Some(" /opt/timeline "), true),
+            page
+        );
+        // Read-only directory.
+        assert_eq!(
+            appimage_update_decision(Some("/usr/bin/x.AppImage"), false),
+            page
+        );
+        // Relative or directory-less paths cannot be trusted to point at the running file.
+        assert_eq!(appimage_update_decision(Some("x.AppImage"), true), page);
+        assert_eq!(appimage_update_decision(Some("./x.AppImage"), true), page);
+        assert_eq!(appimage_update_decision(Some("/"), true), page);
+    }
+
+    #[test]
+    fn the_staging_file_is_hidden_and_next_to_the_appimage() {
+        assert_eq!(
+            appimage_staging_name(Path::new("/home/me/Apps/FFXIV-Timeline.AppImage")).as_deref(),
+            Some(".FFXIV-Timeline.AppImage.update")
+        );
+        assert_eq!(appimage_staging_name(Path::new("/")), None);
     }
 
     #[test]

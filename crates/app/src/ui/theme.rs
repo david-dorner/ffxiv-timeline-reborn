@@ -207,11 +207,24 @@ pub fn to_hex_color(color: Hsla) -> String {
 pub const FONT_FAMILY: &str = "Segoe UI";
 #[cfg(target_os = "macos")]
 pub const FONT_FAMILY: &str = ".SystemUIFont";
+/// Elsewhere (Linux) the bundled Selawik, which has Segoe UI's metrics (`assets/fonts`,
+/// registered by `assets::register_fonts`).
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub const FONT_FAMILY: &str = "Noto Sans";
+pub const FONT_FAMILY: &str = "Selawik";
 
-/// Monospace family (Consolas), used for key caps in help.
+/// Monospace family (Consolas on Windows, the bundled Inconsolata elsewhere), used for key
+/// caps in help.
+#[cfg(target_os = "windows")]
 pub const FONT_MONO: &str = "Consolas";
+#[cfg(not(target_os = "windows"))]
+pub const FONT_MONO: &str = "Inconsolata";
+
+/// Family of the dense numeric fields (HP, stats, job-picker name): Arial on Windows,
+/// the UI family elsewhere.
+#[cfg(target_os = "windows")]
+pub const FONT_FIELD: &str = "Arial";
+#[cfg(not(target_os = "windows"))]
+pub const FONT_FIELD: &str = FONT_FAMILY;
 
 /// The normal line height of Segoe UI at 16px (21px) as a multiple of the font size.
 /// GPUI's default line height is 1.618, so the root sets this (see `ui::app_root`).

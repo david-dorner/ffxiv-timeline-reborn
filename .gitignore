@@ -11,6 +11,8 @@ docs/*
 ### Sample data
 scratch/
 scripts/
+# the release packaging scripts live in the repository root scripts folder
+!/scripts/
 
 ### Local env
 .env.local

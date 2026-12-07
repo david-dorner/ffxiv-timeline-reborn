@@ -5,12 +5,17 @@ on:
     branches: [main]
   pull_request:
 
-# Windows only: the app is a Windows desktop application first, and the GPUI
-# Linux backend needs system libraries (wayland, xkbcommon, vulkan, ...) that
-# this project does not build against yet.
+# A newer push to the same branch or pull request makes the older run useless.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Only standard GitHub-hosted runners are used (free and unlimited for a public
+# repository); no larger or paid runners.
 jobs:
   check:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
 
@@ -27,3 +32,69 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - run: cargo test --workspace --locked
+
+  # Windows on ARM: built on the x64 runner. Tests cannot run there, they run
+  # in the release workflow's smoke test on a native ARM64 machine.
+  build-windows-arm64:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: arm64
+
+      - run: cargo build --locked -p ffxiv-timeline --target aarch64-pc-windows-msvc
+
+  check-linux-x86_64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - run: bash scripts/linux-deps.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: swatinem/rust-cache@v2
+
+      - run: cargo fmt --all --check
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - run: cargo test --workspace --locked
+
+  # Built and tested natively on the ubuntu-22.04-arm runners.
+  check-linux-aarch64:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - run: bash scripts/linux-deps.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
+      - run: cargo build --locked -p ffxiv-timeline
+
+      - run: cargo test --workspace --locked
+
+  # The shell and Python scripts and the workflows are code too.
+  scripts:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - run: sudo apt-get install -y --no-install-recommends shellcheck
+      - run: shellcheck scripts/*.sh
+      - run: python3 -m py_compile scripts/sign-release.py

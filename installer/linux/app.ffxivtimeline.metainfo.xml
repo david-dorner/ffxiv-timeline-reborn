@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.ffxivtimeline</id>
+  <name>FFXIV Timeline Reborn</name>
+  <summary>FFXIV raid timeline and mitigation planner</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.david-dorner">
+    <name>David Dorner</name>
+  </developer>
+  <description>
+    <p>
+      Build and plan FFXIV raid timelines with drag-and-drop mitigation and boss ability
+      placement. Import timelines to plan a mitigation sheet for your static, or create your
+      own and share them.
+    </p>
+    <ul>
+      <li>Canvas view with mitigation coverage shown on the timeline as you place it</li>
+      <li>Simple view with a grid of boss abilities and the mitigations that cover them</li>
+      <li>Export timelines as images or share codes</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">app.ffxivtimeline.desktop</launchable>
+  <url type="homepage">https://github.com/david-dorner/ffxiv-timeline-reborn</url>
+  <url type="bugtracker">https://github.com/david-dorner/ffxiv-timeline-reborn/issues</url>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <provides>
+    <binary>ffxiv-timeline</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/david-dorner/ffxiv-timeline-reborn/main/docs/screenshot-canvas.png</image>
+      <caption>The Canvas view</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/david-dorner/ffxiv-timeline-reborn/main/docs/screenshot-simple.png</image>
+      <caption>The Simple view</caption>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="2.1.1" date="2026-12-07"/>
+  </releases>
+</component>

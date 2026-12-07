@@ -21,7 +21,12 @@
 ; settings and timelines without asking).
 ;
 ; build.ps1 writes build\defines.nsh with the values that change from build to
-; build (version, paths, copyright) and compiles this script.
+; build (version, paths, copyright, architecture) and compiles this script.
+;
+; Two builds come out of this script: ARCH "x64" and ARCH "arm64". The x64
+; installer also runs on Windows on ARM (it installs the x64 build, which runs
+; under emulation); the arm64 installer refuses to run anywhere but on an ARM64
+; Windows. Both are 32-bit x86 installer stubs, which every Windows runs.
 
 Unicode true
 ManifestDPIAware true
@@ -32,8 +37,13 @@ RequestExecutionLevel user
 
 !include "build\defines.nsh"
 
-!ifndef VERSION | VERSIONWITHBUILD | MAINBINARYSRCPATH | OUTFILE | INSTALLERICON | COPYRIGHT | ESTIMATEDSIZE
-  !error "build\defines.nsh must define VERSION, VERSIONWITHBUILD, MAINBINARYSRCPATH, OUTFILE, INSTALLERICON, COPYRIGHT and ESTIMATEDSIZE; run build.ps1"
+!ifndef VERSION | VERSIONWITHBUILD | MAINBINARYSRCPATH | OUTFILE | INSTALLERICON | COPYRIGHT | ESTIMATEDSIZE | ARCH
+  !error "build\defines.nsh must define VERSION, VERSIONWITHBUILD, MAINBINARYSRCPATH, OUTFILE, INSTALLERICON, COPYRIGHT, ESTIMATEDSIZE and ARCH; run build.ps1"
+!endif
+!if "${ARCH}" != "x64"
+  !if "${ARCH}" != "arm64"
+    !error "ARCH must be x64 or arm64, not ${ARCH}"
+  !endif
 !endif
 
 !include MUI2.nsh
@@ -222,10 +232,22 @@ LangString deleteAppData ${LANG_ENGLISH} "Delete the application data"
 ; Install
 
 Function .onInit
+!if "${ARCH}" == "arm64"
+  ; IsWow64Process2 reports the machine the Windows runs on, whatever the
+  ; architecture of this (32-bit x86) installer process. 0xAA64 is ARM64.
+  StrCpy $2 0
+  System::Call 'kernel32::GetCurrentProcess()p.r0'
+  System::Call 'kernel32::IsWow64Process2(p r0, *i .r1, *i .r2)i .r3'
+  ${If} $2 != 43620
+    MessageBox MB_ICONSTOP|MB_OK "This installer is for Windows PCs with an ARM64 processor.$\r$\nDownload the x64 installer instead." /SD IDOK
+    Abort
+  ${EndIf}
+!else
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "${DISPLAYNAME} needs a 64-bit version of Windows."
     Abort
   ${EndIf}
+!endif
 
   ${GetParameters} $InstallerArgs
   ${GetOptions} $InstallerArgs "/P" $PassiveMode

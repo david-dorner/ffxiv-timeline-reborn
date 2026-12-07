@@ -38,7 +38,7 @@ use ffxiv_timeline_core::logic::{
 use crate::app::{state::AppState, update_install::remove_stale_downloads};
 
 /// The running version (the workspace package version).
-const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How long the manifest request may take before the check is abandoned.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -76,13 +76,19 @@ pub fn test_url_allowed(url: &str) -> bool {
         || (!url.is_empty() && !url.contains(['/', '\\', ':']))
 }
 
-/// The HTTP client of the update flow: native TLS, redirects followed, `overall` as the limit
-/// for a whole request.
+/// The TLS stack of the update flow: the system one on Windows, rustls elsewhere.
+#[cfg(windows)]
+const TLS_PROVIDER: ureq::tls::TlsProvider = ureq::tls::TlsProvider::NativeTls;
+#[cfg(not(windows))]
+const TLS_PROVIDER: ureq::tls::TlsProvider = ureq::tls::TlsProvider::Rustls;
+
+/// The HTTP client of the update flow: redirects followed, `overall` as the limit for a whole
+/// request.
 pub fn http_agent(overall: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
+                .provider(TLS_PROVIDER)
                 .build(),
         )
         .timeout_connect(Some(CONNECT_TIMEOUT))
@@ -183,33 +189,46 @@ pub fn start(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ffxiv_timeline_core::logic::update_check::{expected_asset_name, UPDATE_PLATFORM};
 
     fn manifest(version: &str, url: &str) -> String {
         format!(
-            r#"{{"version":"{version}","notes":"notes","platforms":{{"windows-x86_64":{{"signature":"c2ln","url":"{url}"}}}}}}"#
+            r#"{{"version":"{version}","notes":"notes","platforms":{{"{UPDATE_PLATFORM}":{{"signature":"c2ln","url":"{url}"}}}}}}"#
         )
     }
 
-    const REPO_URL: &str = "https://github.com/david-dorner/ffxiv-timeline-reborn/releases/download/v99.0.0/FFXIV-Timeline_99.0.0_x64-setup.exe";
+    /// The repository URL of this platform's asset for 99.0.0.
+    fn repo_url() -> String {
+        format!(
+            "https://github.com/david-dorner/ffxiv-timeline-reborn/releases/download/v99.0.0/{}",
+            expected_asset_name(UPDATE_PLATFORM, "99.0.0").unwrap()
+        )
+    }
+
+    /// A bare file name with the extension of this platform's asset.
+    fn stand_in() -> String {
+        let name = expected_asset_name(UPDATE_PLATFORM, "99.0.0").unwrap();
+        format!("stand-in{}", &name[name.rfind('.').unwrap()..])
+    }
 
     #[test]
     fn only_a_newer_release_is_announced() {
         let network = Source::Network;
-        assert!(newer_release(&network, &manifest("99.0.0", REPO_URL)).is_some());
+        assert!(newer_release(&network, &manifest("99.0.0", &repo_url())).is_some());
         assert_eq!(
-            newer_release(&network, &manifest("99.0.0", REPO_URL))
+            newer_release(&network, &manifest("99.0.0", &repo_url()))
                 .unwrap()
                 .body,
             "notes"
         );
-        assert!(newer_release(&network, &manifest(CURRENT_VERSION, REPO_URL)).is_none());
-        assert!(newer_release(&network, &manifest("0.0.1", REPO_URL)).is_none());
+        assert!(newer_release(&network, &manifest(CURRENT_VERSION, &repo_url())).is_none());
+        assert!(newer_release(&network, &manifest("0.0.1", &repo_url())).is_none());
         assert!(newer_release(&network, "not json").is_none());
     }
 
     #[test]
     fn the_network_only_trusts_installers_of_the_repository() {
-        let elsewhere = manifest("99.0.0", "https://example.com/setup.exe");
+        let elsewhere = manifest("99.0.0", &format!("https://example.com/{}", stand_in()));
         assert!(newer_release(&Source::Network, &elsewhere).is_none());
         assert!(newer_release(&Source::Fake(PathBuf::new()), &elsewhere).is_some());
     }
@@ -217,10 +236,11 @@ mod tests {
     #[test]
     fn the_test_setup_accepts_local_installers_only() {
         assert!(test_url_allowed("stand-in.exe"));
+        assert!(test_url_allowed("stand-in.AppImage"));
         assert!(test_url_allowed("http://127.0.0.1:8123/stand-in.exe"));
         assert!(test_url_allowed("http://localhost:8123/stand-in.exe"));
         assert!(!test_url_allowed(""));
-        assert!(!test_url_allowed(REPO_URL));
+        assert!(!test_url_allowed(&repo_url()));
         assert!(!test_url_allowed("https://127.0.0.1:8123/a.exe"));
         assert!(!test_url_allowed("..\\stand-in.exe"));
         assert!(!test_url_allowed("C:\\stand-in.exe"));
@@ -228,7 +248,7 @@ mod tests {
             dir: PathBuf::new(),
             public_key: String::new(),
         };
-        assert!(newer_release(&Source::Test(setup), &manifest("99.0.0", "stand-in.exe")).is_some());
+        assert!(newer_release(&Source::Test(setup), &manifest("99.0.0", &stand_in())).is_some());
     }
 
     /// Network smoke test (`cargo test -p ffxiv-timeline -- --ignored live_manifest`): once a

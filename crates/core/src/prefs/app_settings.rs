@@ -51,6 +51,9 @@ pub struct AppSettings {
     pub simple_filters: ViewFilters,
     /// Widths and hidden state of the Simple view's columns, including the per-player widths.
     pub simple_columns: ColumnLayout,
+    /// The installed app version the update popup was last shown for; `None` before it
+    /// ever was. The popup appears at most once per installed version.
+    pub update_popup_shown_for_version: Option<String>,
 }
 
 pub const DEFAULT_APP_SETTINGS: AppSettings = AppSettings {
@@ -70,6 +73,7 @@ pub const DEFAULT_APP_SETTINGS: AppSettings = AppSettings {
         hide_tank_busters: false,
     },
     simple_columns: ColumnLayout::new(),
+    update_popup_shown_for_version: None,
 };
 
 impl Default for AppSettings {
@@ -260,12 +264,16 @@ pub fn parse_app_settings(json: &str) -> AppSettings {
         canvas_filters: filters_or(o.get("canvasFilters"), d.canvas_filters),
         simple_filters: filters_or(o.get("simpleFilters"), d.simple_filters),
         simple_columns: columns_or(o.get("simpleColumns")),
+        update_popup_shown_for_version: o
+            .get("updatePopupShownForVersion")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     }
 }
 
 /// Two-space-indented JSON (camelCase keys).
 pub fn serialize_app_settings(settings: &AppSettings) -> String {
-    Json::obj([
+    let mut entries = vec![
         (
             "pinnedBossLaneFullHeight",
             Json::Bool(settings.pinned_boss_lane_full_height),
@@ -288,8 +296,11 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
         ("canvasFilters", filters_json(&settings.canvas_filters)),
         ("simpleFilters", filters_json(&settings.simple_filters)),
         ("simpleColumns", columns_json(&settings.simple_columns)),
-    ])
-    .to_pretty_string()
+    ];
+    if let Some(version) = &settings.update_popup_shown_for_version {
+        entries.push(("updatePopupShownForVersion", Json::str(version)));
+    }
+    Json::obj(entries).to_pretty_string()
 }
 
 #[cfg(test)]
@@ -369,6 +380,7 @@ mod tests {
                 hide_tank_busters: true,
             },
             simple_columns: ColumnLayout::default(),
+            update_popup_shown_for_version: Some("2.1.1".to_string()),
         };
         assert_eq!(parse_app_settings(&serialize_app_settings(&cfg)), cfg);
         for mode in [

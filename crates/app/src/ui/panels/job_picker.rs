@@ -250,7 +250,7 @@ impl Render for JobPicker {
                     .appearance(false)
                     .text_color(rgb_hex(theme::TEXT_TYPE_NAME))
                     // Arial, 12px with a 14px line box.
-                    .font_family("Arial")
+                    .font_family(theme::FONT_FIELD)
                     .text_size(theme::rem(0.75))
                     .line_height(px(14.))
                     .p_0()

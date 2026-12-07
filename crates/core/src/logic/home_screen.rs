@@ -164,7 +164,9 @@ mod tests {
     #[test]
     fn file_names_drop_the_extension() {
         assert_eq!(file_display_name("plans/P9S.fftl"), "P9S");
+        #[cfg(windows)]
         assert_eq!(file_display_name(r"C:\plans\P9S.v2.fftl"), "P9S.v2");
+        assert_eq!(file_display_name("/plans/P9S.v2.fftl"), "P9S.v2");
         assert_eq!(file_display_name("noext"), "noext");
     }
 

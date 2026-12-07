@@ -1,8 +1,20 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/app"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "2.1.1"
 license = "MIT"
 edition = "2021"
+
+# gpui-pre-linux 0.3.15 with three local changes, each marked `ffxiv-timeline patch` in the
+# source (grep for it when moving to a newer gpui):
+# - a window opened with `show: false` is an off-screen window rendered by the wgpu headless
+#   renderer (`linux/headless/window.rs`, `linux/display_connection.rs`), so the Simple view's
+#   image export works and never maps a window on screen; upstream maps every window;
+# - `write_to_clipboard` offers image entries (PNG) on X11 and Wayland; upstream offers text only;
+# - `Cargo.toml`: the `test-support` feature also enables `gpui_wgpu/test-support` (the headless
+#   renderer) and an `image` dependency (the type `render_to_image` returns).
+[patch.crates-io]
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
