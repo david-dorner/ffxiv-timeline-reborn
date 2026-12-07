@@ -231,8 +231,7 @@ jobs:
           import -window root "$1"
           EOS
           xvfb-run -a -s "-screen 0 800x600x24" bash "$RUNNER_TEMP/cube.sh" "shots/diag-vkcube-${{ matrix.arch }}.png" || true
-          identify -format 'vkcube %k colours
-' "shots/diag-vkcube-${{ matrix.arch }}.png" || true
+          identify -format 'vkcube %k colours ' "shots/diag-vkcube-${{ matrix.arch }}.png" || true
           export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           SMOKE_SCREEN=1600x1000x24+32 bash scripts/smoke-linux.sh "dist/FFXIV-Timeline_${VERSION}_${{ matrix.arch }}.AppImage" "shots/diag32-${{ matrix.arch }}.png" crates/core/tests/fixtures/v2_sample_plan.fftl 2>&1 | grep -E "colours|blank" || true
 
