@@ -48,7 +48,12 @@ use super::serialize::{
 use super::upgrade::UpgradeSummary;
 
 /// The application bundle identifier; it names the app-data folder.
+#[cfg(not(target_os = "linux"))]
 pub const BUNDLE_IDENTIFIER: &str = "app.ffxivtimeline";
+/// The application bundle identifier; it names the app-data folder. On Linux it is the
+/// Flatpak / desktop-file app id.
+#[cfg(target_os = "linux")]
+pub const BUNDLE_IDENTIFIER: &str = "io.github.david_dorner.FFXIVTimelineReborn";
 
 /// Single working file. The app only edits one timeline at a time.
 pub const WORKING_FILE: &str = "working-timeline.json";
@@ -388,6 +393,17 @@ mod tests {
             assert!(d.ends_with(BUNDLE_IDENTIFIER), "{d:?}");
             assert_eq!(d.parent().map(Path::to_path_buf), dirs::data_dir());
         }
+    }
+
+    #[test]
+    fn the_data_folder_name_is_fixed_per_platform() {
+        // Windows and macOS keep the folder existing installs use; Linux uses its app id.
+        let expected = if cfg!(target_os = "linux") {
+            "io.github.david_dorner.FFXIVTimelineReborn"
+        } else {
+            "app.ffxivtimeline"
+        };
+        assert_eq!(BUNDLE_IDENTIFIER, expected);
     }
 
     #[test]

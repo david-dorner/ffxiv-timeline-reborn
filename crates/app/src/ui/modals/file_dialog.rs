@@ -216,7 +216,11 @@ impl FileDialogModal {
     fn go_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.path_input.read(cx).value().to_string();
         let target = resolve(&self.dir, &typed);
-        if target.is_dir() {
+        // Clicking a file leaves the focus in this field, so Enter on the unchanged
+        // folder opens the selected file rather than reloading the folder.
+        if target == self.dir && self.selected.is_some() && !self.spec.save {
+            self.confirm(cx);
+        } else if target.is_dir() {
             self.enter(target, window, cx);
         } else {
             self.error = Some("That folder does not exist".into());
