@@ -261,6 +261,16 @@ jobs:
       - name: Build the tarball
         run: bash scripts/build-tarball.sh --version "$VERSION" --out dist
 
+      # The Flatpak bundle packages the binary built above. It is not an
+      # updater asset: Flatpak updates itself, so it is neither signed nor
+      # listed in latest.json.
+      - name: Install the Flatpak tools
+        run: |
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder appstream
+
+      - name: Build the Flatpak bundle
+        run: bash scripts/build-flatpak.sh --version "$VERSION" --out dist
+
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-linux-${{ matrix.arch }}
@@ -271,8 +281,14 @@ jobs:
       - name: Start the AppImage on virtual screens, take a screenshot and export an image
         run: bash scripts/smoke-linux.sh "dist/FFXIV-Timeline_${VERSION}_${{ matrix.arch }}.AppImage" shots/linux-${{ matrix.arch }}.png crates/core/tests/fixtures/v2_sample_plan.fftl
 
+      - name: Install the Flatpak bundle, start it on virtual screens, take a screenshot and export an image
+        run: |
+          flatpak install --user -y --bundle "dist/FFXIV-Timeline_${VERSION}_${{ matrix.arch }}.flatpak"
+          mkdir -p "$RUNNER_TEMP/smoke"
+          SMOKE_TMP="$RUNNER_TEMP/smoke" bash scripts/smoke-linux.sh "$PWD/scripts/flatpak-smoke-run.sh" shots/flatpak-${{ matrix.arch }}.png crates/core/tests/fixtures/v2_sample_plan.fftl
+
       - name: Check the desktop file
-        run: desktop-file-validate installer/linux/app.ffxivtimeline.desktop
+        run: desktop-file-validate installer/linux/io.github.david_dorner.FFXIVTimelineReborn.desktop
 
       - name: Check the tarball
         run: |
@@ -288,8 +304,8 @@ jobs:
           fi
           PREFIX="$RUNNER_TEMP/p" sh "$dir/install.sh"
           test -x "$RUNNER_TEMP/p/bin/ffxiv-timeline"
-          test -f "$RUNNER_TEMP/p/share/applications/app.ffxivtimeline.desktop"
-          test -f "$RUNNER_TEMP/p/share/metainfo/app.ffxivtimeline.metainfo.xml"
+          test -f "$RUNNER_TEMP/p/share/applications/io.github.david_dorner.FFXIVTimelineReborn.desktop"
+          test -f "$RUNNER_TEMP/p/share/metainfo/io.github.david_dorner.FFXIVTimelineReborn.metainfo.xml"
           find "$RUNNER_TEMP/p/share/icons" -type f | head -3
           echo "Tarball OK"
 
@@ -364,7 +380,7 @@ jobs:
           python3 scripts/sign-release.py --dir assets --tag "$TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.txt" --repo "$GITHUB_REPOSITORY" \
             --minisign "$MINISIGN"
-          (cd assets && sha256sum -- *.exe *.AppImage *.tar.gz > SHA256SUMS.txt)
+          (cd assets && sha256sum -- *.exe *.AppImage *.tar.gz *.flatpak > SHA256SUMS.txt)
           cat assets/latest.json
 
       - uses: actions/upload-artifact@v4
@@ -413,7 +429,7 @@ jobs:
           python3 scripts/sign-release.py --dir assets --tag "$TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.txt" --repo "$GITHUB_REPOSITORY" \
             --minisign "$MINISIGN" --key-file "$RUNNER_TEMP/test.key" --public-key "$pub"
-          (cd assets && sha256sum -- *.exe *.AppImage *.tar.gz > SHA256SUMS.txt)
+          (cd assets && sha256sum -- *.exe *.AppImage *.tar.gz *.flatpak > SHA256SUMS.txt)
           cat assets/latest.json
           ls -l assets
 

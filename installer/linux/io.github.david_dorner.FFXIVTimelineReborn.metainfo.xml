@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>app.ffxivtimeline</id>
+  <id>io.github.david_dorner.FFXIVTimelineReborn</id>
   <name>FFXIV Timeline Reborn</name>
   <summary>FFXIV raid timeline and mitigation planner</summary>
   <metadata_license>CC0-1.0</metadata_license>
@@ -20,7 +20,7 @@
       <li>Export timelines as images or share codes</li>
     </ul>
   </description>
-  <launchable type="desktop-id">app.ffxivtimeline.desktop</launchable>
+  <launchable type="desktop-id">io.github.david_dorner.FFXIVTimelineReborn.desktop</launchable>
   <url type="homepage">https://github.com/david-dorner/ffxiv-timeline-reborn</url>
   <url type="bugtracker">https://github.com/david-dorner/ffxiv-timeline-reborn/issues</url>
   <categories>

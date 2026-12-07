@@ -87,7 +87,9 @@ pub fn can_self_update() -> bool {
 /// [`appimage_update_decision`].
 #[cfg(not(windows))]
 fn appimage_target() -> Option<PathBuf> {
-    use ffxiv_timeline_core::logic::update_install::{appimage_update_decision, AppImageUpdate};
+    use ffxiv_timeline_core::logic::update_install::{
+        appimage_update_decision, running_in_flatpak, AppImageUpdate,
+    };
     static TARGET: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     TARGET
         .get_or_init(|| {
@@ -100,7 +102,11 @@ fn appimage_target() -> Option<PathBuf> {
             let value = std::env::var("APPIMAGE").ok().filter(|_| inside);
             let path = value.as_deref().map(Path::new);
             let usable = path.is_some_and(|p| p.is_file() && p.parent().is_some_and(dir_writable));
-            match appimage_update_decision(value.as_deref(), usable) {
+            let flatpak = running_in_flatpak(
+                std::env::var("FLATPAK_ID").ok().as_deref(),
+                Path::new("/.flatpak-info").exists(),
+            );
+            match appimage_update_decision(value.as_deref(), usable, flatpak) {
                 AppImageUpdate::Replace(path) => Some(path),
                 AppImageUpdate::ReleasePage => None,
             }

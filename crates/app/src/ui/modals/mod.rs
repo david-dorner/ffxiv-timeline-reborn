@@ -6,6 +6,7 @@ pub mod add_phase;
 pub mod app_settings;
 pub mod clear_timeline;
 pub mod delete_boss_type;
+pub mod file_dialog;
 pub mod form_input;
 pub mod help;
 pub mod job_defaults;

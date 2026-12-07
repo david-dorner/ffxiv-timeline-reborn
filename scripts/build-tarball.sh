@@ -36,8 +36,8 @@ dir="$stage/$name"
 
 install -m755 "$binary" "$dir/ffxiv-timeline"
 if command -v strip >/dev/null; then strip "$dir/ffxiv-timeline" || true; fi
-install -m644 "$lin/app.ffxivtimeline.desktop" "$dir/"
-install -m644 "$lin/app.ffxivtimeline.metainfo.xml" "$dir/"
+install -m644 "$lin/io.github.david_dorner.FFXIVTimelineReborn.desktop" "$dir/"
+install -m644 "$lin/io.github.david_dorner.FFXIVTimelineReborn.metainfo.xml" "$dir/"
 cp -R "$lin/icons" "$dir/icons"
 install -m644 "$root/LICENSE" "$dir/licenses/LICENSE"
 for f in "$root"/crates/app/assets/fonts/OFL-*.txt; do install -m644 "$f" "$dir/licenses/"; done
@@ -50,8 +50,8 @@ set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 prefix="${PREFIX:-$HOME/.local}"
 install -Dm755 "$here/ffxiv-timeline" "$prefix/bin/ffxiv-timeline"
-install -Dm644 "$here/app.ffxivtimeline.desktop" "$prefix/share/applications/app.ffxivtimeline.desktop"
-install -Dm644 "$here/app.ffxivtimeline.metainfo.xml" "$prefix/share/metainfo/app.ffxivtimeline.metainfo.xml"
+install -Dm644 "$here/io.github.david_dorner.FFXIVTimelineReborn.desktop" "$prefix/share/applications/io.github.david_dorner.FFXIVTimelineReborn.desktop"
+install -Dm644 "$here/io.github.david_dorner.FFXIVTimelineReborn.metainfo.xml" "$prefix/share/metainfo/io.github.david_dorner.FFXIVTimelineReborn.metainfo.xml"
 (cd "$here/icons" && find hicolor -type f) | while read -r f; do
   install -Dm644 "$here/icons/$f" "$prefix/share/icons/$f"
 done
