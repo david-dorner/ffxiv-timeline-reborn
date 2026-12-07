@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "ffxiv-timeline"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "ffxiv-timeline-core",
  "futures",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "ffxiv-timeline-core"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
