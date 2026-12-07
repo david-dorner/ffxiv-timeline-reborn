@@ -10,6 +10,14 @@ A drag-and-drop planner for FFXIV raid fights: users place boss abilities on a t
 A damaging action the boss performs during a fight (e.g. *Death Sentence*, *Replication I*). Modeled as a **type** authored by the user plus one or more **instances** placed on the timeline.
 _Avoid_: skill, attack, mechanic
 
+**Alias**:
+A user-chosen display name for a **boss ability** type (e.g. *Auto Attacks* shown for an ability the game calls something else). Optional, not unique, and never replaces the official `name`, which stays the identity in the file. A blank alias counts as none. Shown according to **Alias display**; the sidebar ability list shows aliases only when its own preference is on.
+_Avoid_: nickname, rename, synonym (in UI prose)
+
+**Alias display**:
+The app-global preference choosing how a boss ability's name is shown wherever names appear (canvas **Label**, **Simple Timeline View**, shares): *Official*, *Alias* (the default), *Alias (Official)* or *Official (Alias)*. A type without an alias always shows its official name.
+_Avoid_: name mode, alias mode (in user-facing prose)
+
 **Boss timeline**:
 The subset of a Timeline comprising `boss_ability_types` and `boss_ability_instances`, plus the timeline-level fields required to interpret them (`fight_duration_sec`, `boss_name`). The unit of **Import** / **Export** scoped to the **boss panel**. Distinct from *the* Timeline, which is the whole document (roster, mits, phase markers, notes, plus the boss timeline). A boss timeline is *part of* a Timeline, never its own standalone document.
 _Avoid_: boss plan, boss timeline file (the exported file is called a *boss-timeline export*, extension `.ffbt`), boss schedule
@@ -23,8 +31,16 @@ A reusable definition of a boss ability or mitigation. Authored once, referenced
 _Avoid_: definition, template, kind
 
 **Instance**:
-A specific occurrence of a type on the timeline at a specific **effect time**. Has a stable ID and is the unit of serialization. Inherits values from its type unless explicitly overridden.
+A specific occurrence of a type on the timeline at a specific **effect time**. Has a stable ID and is the unit of serialization. Inherits values from its type unless explicitly overridden (see **Override**). A multi-hit instance owns a **Hit series**.
 _Avoid_: occurrence (in user-facing prose), event
+
+**Override**:
+A value stored on one boss **instance** that replaces its **type**'s value for that instance only: `base_damage`, `damage_type`, `target_pattern`, `boss_targetable`, and `all_tanks` (tank busters). Anything not overridden follows the type. A **Series hit** may carry its own overrides, which win over the placement's, which win over the type's.
+_Avoid_: custom value, per-instance copy
+
+**Placement label**:
+An optional short name (`label`) on a boss **instance** shown in place of the ability's name or **Alias**. On a **Hit series** it names every hit that has no label of its own; a **Series hit** may carry its own. Set in the placement's details in the boss ability panel.
+_Avoid_: nickname, title, tag
 
 **Placement**:
 The user action of dropping an **instance** onto the timeline — clicking the boss lane to open the **BossPlacementPicker**, or clicking a mit sub-lane track. Distinct from **Instance**: an instance is the persisted record; a placement is the gesture that creates one.
@@ -41,6 +57,10 @@ _Avoid_: party, group, team
 **Slot order**:
 The top-to-bottom sequence of the 8 **player slots**, encoded by their position in the **Roster** array. A document-level property — it travels on **Export** / share and is the single canonical order that the **RosterPanel**, **canvas** player lanes, and **Simple Timeline View** slot columns all reflect; there is no per-view order. User-reorderable. Distinct from **Mit lane layout**, which orders **Sub-lanes** *within* a slot and is a per-viewer app preference, not part of the timeline file.
 _Avoid_: roster order, slot index (as a user-facing term), lane order
+
+**Custom order**:
+The user's drag order of boss ability **type**s, stored as the order of `boss_ability_types` in the timeline file and so travelling on **Export** / share. The boss ability panel's sort — *Custom order*, *First appearance*, *Alphabetical* — is a non-persisted view choice; only Custom order is the stored one.
+_Avoid_: manual sort, type order (in user-facing prose)
 
 **Job**:
 The specific playable FFXIV class a **player slot** is set to (e.g. `PLD`, `WAR`, `WHM`, `BLM`). One of the 21 supported jobs, plus the sentinel `unset`. Determines which mitigation library entries can be placed on the slot. Stored on the slot; distinct from **Role**.
@@ -63,11 +83,19 @@ An app-global, per-**job** max-HP value the user configures once (e.g. `WAR` →
 _Avoid_: HP preset, saved HP, base HP, HP profile, locked HP
 
 **Phase**:
-A user-annotated contiguous segment of the timeline, defined by a `start_time` and a name. Phases tile `[0, fight_duration_sec]` — every moment of the fight belongs to exactly one phase; phases never overlap or leave gaps. **Organizational only**: phase membership is a derived label on instances, not a container that owns them. Boss instances and mit instances store absolute **effect time**; their phase is computed from which `[phase.start_time, next_phase.start_time)` interval contains it. Sliding a phase's `start_time` re-labels instances, never relocates them — cooldowns and **active windows** are agnostic to phase boundaries and span them freely. When a Timeline has zero user-added phases, the phase UI is hidden entirely (single-row ruler, no **Phase divider**, no **Phase ordinal** prefix). The first phase's `start_time` is structurally `0` and is read-only.
+A user-annotated contiguous segment of the timeline, defined by a `start_time` and a name. Phases tile `[0, fight_duration_sec]` — every moment of the fight belongs to exactly one phase; phases never overlap or leave gaps. **Organizational only**: phase membership is a derived label on instances, not a container that owns them. Boss instances and mit instances store absolute **effect time**; their phase is computed from which `[phase.start_time, next_phase.start_time)` interval contains it. Sliding a phase's `start_time` re-labels instances, never relocates them — cooldowns and **active windows** are agnostic to phase boundaries and span them freely. When a Timeline has zero user-added phases, the phase UI is hidden entirely (single-row ruler, no **Phase divider**, no **Phase label** prefix). The first phase's `start_time` is structurally `0` and is read-only. A phase is either a regular phase or an **Intermission** (its `kind`).
 _Avoid_: act, segment, section, stage
 
+**Intermission**:
+The second kind of **Phase**. Tiles the timeline like any phase and is counted separately from regular phases (`P1`, `P2`, `I1`, `P3`). Toggled per phase row (P/I); the first phase is always a regular phase. Default name "Intermission N".
+_Avoid_: break, transition, interlude
+
+**Phase label**:
+The short prefix users see for a **Phase**: its kind letter plus its running number among phases of the same kind — `P2`, `I1` (`phase_labels` in `crates/core/src/domain/phases.rs`). Derived, never stored; never affected by the user-given phase name. Re-numbers when phases are added, removed, retyped or slid. Prefixes the boss-lane **Label**, boss ability panel groups, **Conflict** rows, the phase pickers and **Simple Timeline View** rows. Distinct from **Phase ordinal**, the internal list position the label is derived from.
+_Avoid_: phase number, phase tag
+
 **Phase ordinal**:
-The 1-indexed position of a **Phase** in the timeline's ordered phase list. Drives the `P?:` prefix rendered on the boss-lane **Label** chip, **BossAbilityPanel** sub-rows, **ConflictsPanel** rows that reference a boss instance, and **Simple Timeline View** rows (which also gain phase header/separator rows at each boundary; flat list when there are zero phases). Derived from list position — never stored, never affected by the user-given phase name (renaming a phase from `"Phase 2"` to `"Adds"` does not change its prefix). Re-numbers automatically when phases are added, deleted (via merge-into-previous), or have their boundaries slid.
+The 1-indexed position of a **Phase** in the timeline's ordered phase list. Internal: the user-facing prefix is the **Phase label**, which counts regular phases and **Intermission**s separately (so ordinal 3 may read `I1`). Simple Timeline View gains phase header/separator rows at each boundary (flat list when there are zero phases). Derived from list position — never stored, never affected by the user-given phase name (renaming a phase from `"Phase 2"` to `"Adds"` does not change its label). Re-numbers automatically when phases are added, deleted (via merge-into-previous), or have their boundaries slid.
 _Avoid_: phase number, phase index, phase id (in user-facing prose)
 
 ### Targeting & effects
@@ -81,20 +109,28 @@ A type-level enum on a boss ability with three values:
 
 - `raidwide` — hits all 8 player slots; no **Targeting** needed.
 - `targeted` — hits a user-picked subset of 1–8 slots; each hit player takes the full `base_damage`. Requires **Targeting**. Covers tankbusters, spreads, line cleaves, towers, and any other "each picked player eats the full hit" mechanic.
-- `stack` — hits a user-picked subset of 1–8 slots; the type's `base_damage` is divided evenly across the picked targets, then each player applies their own mits to their share. Requires **Targeting**. Covers shared tankbusters, raid-wide stacks, and any other "total damage gets split N ways" mechanic.
+- `stack` — hits a user-picked subset of 1–8 slots; the type's `base_damage` is divided evenly across the picked targets, then each player applies their own mits to their share. Every surface (damage chips, **Simple Timeline View**, image export, markdown share) shows that per-person amount, not the total. Requires **Targeting**. Covers shared tankbusters, raid-wide stacks, and any other "total damage gets split N ways" mechanic.
 
 Edge cases:
 
 - A `stack` with 0 picked targets is invalid — same `unset_target` conflict as a `targeted` instance with no pick.
 - A `stack` with 1 picked target is mathematically identical to `targeted` with the same slot; both shapes are allowed and the user decides which framing to use.
-- Mixed-distribution casts (e.g. a raidwide AoE *plus* a tankbuster from the same boss action) are modeled as two instances at the same `effect_time`, not as a single pattern. Multi-hit sequences (e.g. 3-hit chain casts) are likewise one instance per hit.
+- Mixed-distribution casts (e.g. a raidwide AoE *plus* a tankbuster from the same boss action) are modeled as two instances at the same `effect_time`, not as a single pattern. A multi-hit sequence (e.g. a 3-hit chain cast) is one instance owning a **Hit series**; each **Series hit** evaluates on its own.
 
 Finer-grained patterns such as `spread` are not currently in the enum — they collapse cleanly into `targeted`.
 _Avoid_: attack type, distribution, spread pattern
 
 **Tank buster**:
-A **boss ability** type marked as aimed at the tanks (optional `tank_buster` field: `all_tanks`, `hits`, `hit_spacing_sec`), created with the "New Tank Buster" button. Its **target pattern** is `targeted` or `stack`, never `raidwide`. With `all_tanks` it hits every tank **player slot** of the **roster** at evaluation time (each tank separately when `targeted`, split between them when `stack`), so no **Targeting** is picked; without it each instance picks tank slots only. `hits` > 1 repeats the hit `hit_spacing_sec` apart within one instance — the exception to "one instance per hit" above. Shown distinctly on the canvas, Simple view and image export.
+A **boss ability** type marked as aimed at the tanks (optional `tank_buster` field: `all_tanks`, `hits`, `hit_spacing_sec`), created with the "New Tank Buster" button. Its **target pattern** is `targeted` or `stack`, never `raidwide`. With `all_tanks` it hits every tank **player slot** of the **roster** at evaluation time (each tank separately when `targeted`, split between them when `stack`), so no **Targeting** is picked; without it each instance picks tank slots only. `hits` > 1 makes each placement a **Hit series** of that many **Series hits**, `hit_spacing_sec` apart. When it shares an **effect time** with party damage the tank buster sorts first, so a tank's personal cooldown is first applied to it. Shown distinctly on the canvas, Simple view and image export.
 _Avoid_: TB, buster (alone), tankbuster mechanic
+
+**Hit series**:
+A single boss **instance** that owns several hits in a row (`series`): the placement's `effect_time` is the first hit, later hits land `hit_spacing_sec` apart (or at a hit's own offset). Created by placing a **tank buster** with `hits` > 1 or a regular ability whose type has a multi-hit setting (`multi_hit`: `hits`, `hit_spacing_sec`); the placement's time, targets and **Override**s apply to every hit unless a hit sets its own. Unified into one **Label** on the canvas and one collapsible row in the **Simple Timeline View** (first hit with a note like `x3 / 3s` by default, or every hit as `1/3`, `2/3`…). Everything that evaluates hits sees the flattened hits, so survival math treats each **Series hit** like a plain instance.
+_Avoid_: multi-hit instance (acceptable colloquially), combo, chain
+
+**Series hit**:
+One hit of a **Hit series**, with its own id. Its overrides, **Placement label**, targets (`None` = the placement's), **Full heal** flags and offset are editable individually; the first hit's id is the placement's own id and it never has an offset.
+_Avoid_: child instance, sub-hit
 
 **Boss targetable**:
 A type-level boolean on a boss ability. `true` (the default) means the boss can be hit by player actions during this ability; `false` means the boss is out of reach but still capable of outputting damage (a long cast from off-arena, an untargetable add phase, etc.). When `false`, every mitigation with `affects: boss_debuff` (Reprisal, Addle, Feint, …) is excluded from this hit's % mit walk — the debuff can't land on something you can't target. Per-type, not per-instance: if the same ability fires in both states (e.g. targetable in one phase, untargetable in another), the user authors a second `BossAbilityType` rather than overriding per-instance.
@@ -133,7 +169,7 @@ The time interval `[effect_time, effect_time + duration_seconds]` during which a
 _Avoid_: uptime, buff window, duration window
 
 **Hit**:
-A boss ability instance's effect landing on one specific **player slot**. One instance produces 1–8 hits depending on its **target pattern** (`raidwide` → 8; `targeted` → the count of picked slots; an instance with `unset_target` → 0). The granularity at which **Coverage** and damage math are evaluated.
+A boss ability instance's effect landing on one specific **player slot**. One instance (or one **Series hit**) produces 1–8 hits depending on its **target pattern** (`raidwide` → 8; `targeted` → the count of picked slots; an instance with `unset_target` → 0). The granularity at which **Coverage** and damage math are evaluated.
 _Avoid_: damage event, impact, strike
 
 **Coverage**:
@@ -183,6 +219,26 @@ _Avoid_: tank passive, tank mit
 **Utility entry**:
 A mit-library entry with `mechanic: "utility"`, no % mit, and no **Barrier**. Acts as a planner anchor for abilities whose strategic value matters even without direct damage reduction (e.g. Macrocosmos, Pneuma). Renders as a marker on the timeline but contributes no math.
 _Avoid_: planner mit, dummy mit
+
+**Group mitigation**:
+A **Mitigation** that shields or reduces damage for someone besides its caster (party, single target, boss debuff, invulnerability), is a party-wide anchor, or has a **child mit** that does (`is_group_mitigation`, `crates/core/src/logic/mit_display.rs`), plus a few heal-only or buff-only exceptions listed there. A few types count only in one situation (Helios Conjunction / Aspected Benefic under Neutral Sect; Tempera Coat when Tempera Grassa spread it), and a single-target cast only on its caster (or, for a tank caster, only on tanks) does not count. Drives the "Mitigation: All / Group only" view filter, kept separately for the canvas and the **Simple Timeline View** and defaulting to *All*. Display only — never affects the survival math.
+_Avoid_: party mit, raid mit, shared mit
+
+**Receiver**:
+The **player slot** a tank's single-target cooldown is cast on when that is someone other than the caster (e.g. Intervention on a different tank), derived from the cast's **Targeting**. Shown as a job icon on every **Simple Timeline View** chip of that cooldown and in the image export; a tank cooldown with no target picked yet is flagged unset.
+_Avoid_: target (alone, it means **Targeting**), recipient (reserved for barrier pools), beneficiary
+
+**Modifier cast**:
+A **Mitigation** that changes another cast instead of mitigating on its own — it primes the caster's next matching cast (Zoe, Recitation, Emergency Tactics) or takes another cast's shield over (Deployment Tactics). In the **Simple Timeline View**, image export and markdown share it has no chip of its own: it appears as a round corner badge on the **Home cell** chip of the cast that used it. A modifier nothing used shows as a normal chip. The canvas keeps its own **Bar**.
+_Avoid_: buff cast, prime (as a noun in user-facing prose), add-on
+
+**Lead time**:
+How many seconds before its **First covered hit** a mitigation was cast, shown on a **Home cell** chip as `-N` when strictly above the lead-time threshold (app preference, default 5 s). Display only.
+_Avoid_: pre-cast, offset (see **Default lead offset**)
+
+**Default lead offset**:
+The app-global preference (default 2 s, 0–30) for how far before the clicked hit a **Mit picker** selection in the **Simple Timeline View** places the cast. Parallels **Job HP default** as a once-configured convenience; stored with the app, not in a timeline file.
+_Avoid_: lead time (a read-out of an existing cast, not this setting), pre-cast delay
 
 **Reference note**:
 Authored modeling-caveat prose stored per mit-library entry (`reference_notes?: string[]`) — the *why* a number is what it is, when no structured field can express it (e.g. PLD Guardian's shield is approximated as a flat 15% max-HP because cure potency isn't modeled). A sibling of `wiki_url`: provenance about the model, not presentation. Behavior the structured fields already encode (tiers, **Affects**, **Shared recast**, charges) is *derived* where shown, never duplicated here.
@@ -238,7 +294,7 @@ The damage walk that produces the **damage chip** data, run by the **survival ev
 _Avoid_: render pass, final pass, damage pass
 
 **Schema version**:
-The integer at the root of a saved timeline file. The deserializer upgrades version 2 files on load (`crates/core/src/persistence/upgrade.rs`) and rejects any other version. The current value is the `TIMELINE_SCHEMA_VERSION` constant (`crates/core/src/domain/types.rs`) — the source of truth; it is `3` since the barrier, crit and per-instance override keys were added (`end_after_seconds`, `only_slot_ids`, `crit`, `amount`, slot `first_draw`).
+The integer at the root of a saved timeline file. The deserializer upgrades version 2, 3 and 4 files on load (`crates/core/src/persistence/upgrade.rs`) and rejects any other version. The current value is the `TIMELINE_SCHEMA_VERSION` constant (`crates/core/src/domain/types.rs`) — the source of truth; it is `5`. Version 3 added the barrier, crit and per-instance override keys; 4 added **Alias**, `multi_hit`, **Override**s and **Phase** `kind`; 5 added the **Placement label** and **Hit series** keys. Later versions only add optional keys.
 _Avoid_: file version, format version
 
 ### Canvas
@@ -322,6 +378,14 @@ _Avoid_: boss inspector, ability panel, information panel, boss info, properties
 A thin (1px), low-opacity, neutral-colored vertical line painted across every **Lane** and **Sub-lane** at each **Phase** boundary (i.e., at each phase's `start_time` except the first). Z-ordered *behind* **Bars** and **Markers** so mit-bar and boss-marker visuals remain authoritative where they overlap the divider — preserving the "phases are organizational only" rule that cooldowns and **active windows** flow uninterrupted across boundaries. Hidden entirely when the timeline has zero user-added phases.
 _Avoid_: phase boundary line, phase break, separator
 
+**Phase focus**:
+A non-persisted view state (toolbar "Show" dropdown) restricting the **canvas** or the **Simple Timeline View** to a single **Phase** or **Intermission**; everything else is hidden from that view but still exists and still feeds the survival math. Each view keeps its own focus. Not part of the timeline file.
+_Avoid_: phase filter, phase isolate, solo phase
+
+**Pinned boss lane**:
+The boss lane's sticky behaviour while the **canvas** scrolls vertically (toggle in the canvas toolbar). Pinned, the empty top of the **Label strip** scrolls away until the topmost visible **Label** reaches the ruler, then the lane stays put; an app preference ("Keep pinned boss lane at full height", default off) pins the whole strip instead.
+_Avoid_: sticky lane, frozen lane
+
 ### Imports
 
 **Import** / **Export**:
@@ -349,7 +413,7 @@ _Avoid_: splice (means join, not cut), clip, crop, trim
 An alternate, grid-shaped render of the **same** Timeline — a lens, not a separate document. Switching between it and the **canvas** (the "advanced" view) never copies or stages data: every edit made in either view mutates the one shared store immediately. The toggle swaps **only** the central editor region (`editor-main`, where `TimelineCanvas` lives); the left sidebar (`PhasesPanel`, `BossAbilityPanel`) and right sidebar (`MitInspectorPanel`, `ConflictsPanel`) stay mounted in both views, so **Selection**, the inspector, target picking, and conflict reporting behave identically regardless of view. Within this section only, "row" and "column" are canonical (a grid genuinely has them) — this is a deliberate exception to the **Lane** entry's _Avoid_ of "row", and the two never apply to the same surface (the canvas has Lanes; the Simple Timeline View has rows).
 
 **Simple Timeline View**:
-The grid lens on a Timeline. Fixed left columns — **Ability Time**, **Ability Cast Name**, **Type** (damage type), **Damage** — followed by one **Slot column** per *currently displayed* roster slot (respecting the same hide/show state as the canvas). Each row is one **Boss ability instance**, sorted by `effect_time` ascending and tiebroken by position in `boss_ability_instances` (insertion order) for simultaneous hits; each **Cell** at (row × slot) holds that slot's mitigations for that **hit**. The Damage column always shows the type's raw `base_damage` verbatim — never split for a `stack`, never reduced by mits. No **Lethal** styling or survival math appears here: the canvas is "advanced mode" where mitigations are planned to actually survive damage, and the Simple Timeline View is the cliff-notes that communicate *where* mitigations are expected to be present. Purpose: an at-a-glance view of which mitigations cover which hits, in discrete events rather than the canvas's second-by-second detail.
+The grid lens on a Timeline. Fixed left columns — **Ability Time**, **Ability Cast Name**, **Type** (damage type), **Damage** — followed by one **Slot column** per *currently displayed* roster slot (respecting the same hide/show state as the canvas). Each row is one hit — a plain **Boss ability instance** or one **Series hit** — sorted by `effect_time` ascending, a **tank buster** first among simultaneous hits, then by insertion order. A **Hit series** is one collapsible row: by default only its first hit with a count/interval note, with a toolbar First/All control and a per-row toggle; each **Cell** at (row × slot) holds that slot's mitigations for that **hit**. The Damage column shows the damage each person takes before mitigation — the **Override**-resolved `base_damage`, divided between the picked targets for a `stack` — never reduced by mits. No **Lethal** styling or survival math appears here: the canvas is "advanced mode" where mitigations are planned to actually survive damage, and the Simple Timeline View is the cliff-notes that communicate *where* mitigations are expected to be present. Purpose: an at-a-glance view of which mitigations cover which hits, in discrete events rather than the canvas's second-by-second detail.
 _Avoid_: simple view (acceptable colloquially), simplified viewer, excel view, table view, grid view
 
 **Slot column**:
@@ -361,7 +425,7 @@ The intersection of one row (a **Boss ability instance**) and one **Slot column*
 _Avoid_: grid cell, tile
 
 **Home cell**:
-The single editable **Cell** for a mitigation instance in the **Simple Timeline View**: the cell of its **First covered hit** on the instance's slot column. For a **Mit picker** placement this is the row the mit was added to (its `effect_time` already equals a hit time); for a canvas-placed *off-hit* mit (one whose `effect_time` falls between hits) it is the first hit its **active window** reaches — a display-only projection that never rewrites the instance's real `effect_time`. An instance whose active window covers *no* hit has no home cell and is invisible in the grid (it protects nothing). Exactly one home cell per visible instance.
+The single editable **Cell** for a mitigation instance in the **Simple Timeline View**: the cell of its **First covered hit** on the instance's slot column. For a **Mit picker** placement this is the row the mit was added to (its `effect_time` already equals a hit time); for a canvas-placed *off-hit* mit (one whose `effect_time` falls between hits) it is the first hit its **active window** reaches — a display-only projection that never rewrites the instance's real `effect_time`. An instance whose active window covers *no* hit has no home cell and is invisible in the grid (it protects nothing). A cast is *first applied* on every visible row at the earliest effect time it covers, so simultaneous hits are all Home; when filters hide its first row (hidden tank busters, **Phase focus**, a collapsed **Hit series**), the first visible row it covers takes over as Home, with its **Receiver**, **Lead time** and **Modifier cast** badges. Later rows show a **Coverage marker**.
 _Avoid_: owner cell, source cell
 
 **First covered hit**:
