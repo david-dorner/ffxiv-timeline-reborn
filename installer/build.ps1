@@ -8,16 +8,26 @@
   environment variable, the PATH or, failing those, downloaded once (portable
   zip, checksum verified) into installer\build\nsis.
 
-  Output: <OutDir>\FFXIV-Timeline_<version>_x64-setup.exe (its full path is
-  also the last line written to the output stream).
+  Output: <OutDir>\FFXIV-Timeline_<version>_<arch>-setup.exe (its full path
+  is also the last line written to the output stream), with <arch> x64 or
+  arm64. The arm64 installer only runs on an ARM64 Windows; the x64 installer
+  runs on both (under emulation on ARM64).
 
 .EXAMPLE
   cargo build --release -p ffxiv-timeline
   .\installer\build.ps1
+
+.EXAMPLE
+  cargo build --release --locked -p ffxiv-timeline --target aarch64-pc-windows-msvc
+  .\installer\build.ps1 -Arch arm64
 #>
 [CmdletBinding()]
 param(
-    # The release executable to package.
+    # The processor the installer is for.
+    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
+    # The release executable to package; defaults to the release build for
+    # -Arch (target\release for x64, target\aarch64-pc-windows-msvc\release
+    # for arm64).
     [string]$Exe,
     # The version to build; defaults to the workspace version in Cargo.toml.
     [string]$Version,
@@ -32,7 +42,13 @@ $ErrorActionPreference = 'Stop'
 $InstallerDir = $PSScriptRoot
 $RepoRoot = Split-Path -Parent $InstallerDir
 $BuildDir = Join-Path $InstallerDir 'build'
-if (-not $Exe) { $Exe = Join-Path $RepoRoot 'target\release\ffxiv-timeline.exe' }
+if (-not $Exe) {
+    $Exe = if ($Arch -eq 'arm64') {
+        Join-Path $RepoRoot 'target\aarch64-pc-windows-msvc\release\ffxiv-timeline.exe'
+    } else {
+        Join-Path $RepoRoot 'target\release\ffxiv-timeline.exe'
+    }
+}
 if (-not $OutDir) { $OutDir = Join-Path $BuildDir 'out' }
 
 # Portable NSIS (the build the Tauri bundler downloads as well).
@@ -73,10 +89,31 @@ function Find-Makensis {
     return $makensis
 }
 
+# The processor a PE file is built for, from the machine field of its header.
+function Get-PeMachine([string]$Path) {
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $reader = New-Object System.IO.BinaryReader($stream)
+        $stream.Position = 0x3C
+        $stream.Position = $reader.ReadInt32() + 4
+        return $reader.ReadUInt16()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 if (-not (Test-Path -LiteralPath $Exe)) {
-    throw "The release executable '$Exe' does not exist. Run: cargo build --release -p ffxiv-timeline"
+    $hint = if ($Arch -eq 'arm64') { 'cargo build --release --locked -p ffxiv-timeline --target aarch64-pc-windows-msvc' } else { 'cargo build --release -p ffxiv-timeline' }
+    throw "The release executable '$Exe' does not exist. Run: $hint"
 }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
+
+# 0x8664 is x64, 0xAA64 is ARM64: an installer must not carry the other one.
+$expectedMachine = if ($Arch -eq 'arm64') { 0xAA64 } else { 0x8664 }
+$machine = Get-PeMachine $Exe
+if ($machine -ne $expectedMachine) {
+    throw ("The executable '$Exe' is built for machine 0x{0:X4}, not for $Arch (0x{1:X4})." -f $machine, $expectedMachine)
+}
 
 if (-not $Version) { $Version = Get-WorkspaceVersion }
 $Version = $Version.TrimStart('v')
@@ -105,7 +142,7 @@ if ($licenseLines.Count -gt 0) {
 
 New-Item -ItemType Directory -Force -Path $BuildDir, $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
-$outFile = Join-Path $OutDir "FFXIV-Timeline_${Version}_x64-setup.exe"
+$outFile = Join-Path $OutDir "FFXIV-Timeline_${Version}_${Arch}-setup.exe"
 $icon = Join-Path $RepoRoot 'crates\app\assets\icon.ico'
 $sizeKb = [int][math]::Ceiling((Get-Item -LiteralPath $Exe).Length / 1KB)
 
@@ -118,6 +155,7 @@ $defines = @"
 !define INSTALLERICON "$icon"
 !define COPYRIGHT "$copyright"
 !define ESTIMATEDSIZE $sizeKb
+!define ARCH "$Arch"
 "@
 [System.IO.File]::WriteAllText((Join-Path $BuildDir 'defines.nsh'), $defines, (New-Object System.Text.UTF8Encoding $true))
 

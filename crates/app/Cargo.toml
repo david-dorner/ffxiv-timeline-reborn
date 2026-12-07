@@ -14,12 +14,23 @@ gpui-base = "0.12"
 rust-embed = { version = "8", features = ["debug-embed"] }
 gpui-platform = { package = "gpui-pre-platform", version = "0.3.15" }
 gpui-kit-assets = "0.12"
-rfd = { version = "0.16", default-features = false, features = ["common-controls-v6"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-ureq = { version = "3", default-features = false, features = ["native-tls"] }
+
+# Linux: rustls (no system OpenSSL needed); Wayland and X11 are both compiled in and gpui
+# picks one at run time. Windows uses Schannel through native-tls.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui-platform = { package = "gpui-pre-platform", version = "0.3.15", features = ["wayland", "x11"] }
+rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "async-std"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# rfd reports a failing dialog backend only through `log`; see `dialogs::portal`.
+log = "0.4"
+# Image Share capture: `render_to_image` on an off-screen window (see the workspace manifest).
+gpui-linux = { package = "gpui-pre-linux", version = "=0.3.15", features = ["test-support"] }
 
 # `Window::render_to_image` (Image Share capture) is gated behind gpui's `test-support`.
 [target.'cfg(windows)'.dependencies]
+rfd = { version = "0.16", default-features = false, features = ["common-controls-v6"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 windows = { version = "0.61", features = ["Win32_Globalization", "Win32_System_Registry"] }
 gpui-windows = { package = "gpui-pre-windows", version = "=0.3.15", features = ["test-support"] }
 

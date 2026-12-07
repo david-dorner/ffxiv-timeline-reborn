@@ -1,27 +1,58 @@
 name: Release
 
 # Push a tag vMAJOR.MINOR.PATCH (annotated, with the release notes as its
-# message) to build the Windows installer and attach it to a draft release.
-# The draft is published by hand; the in-app updater reads latest.json from the
-# latest published release.
+# message) to build the Windows installers (x64 and ARM64), the Linux AppImages
+# and the Linux tarballs (x86_64 and aarch64), sign them and attach everything
+# to a draft release. The draft is published by hand; the in-app updater reads
+# latest.json from the latest published release.
 #
-# Needs the repository secret UPDATER_SIGNING_KEY: the full text of the
-# minisign secret key file whose public key is built into the app.
+# A manual run (workflow_dispatch) is always a dry run: it builds everything
+# and runs the smoke tests, but creates no release and never reads the signing
+# secret.
+#
+# Only the job "sign" reads the repository secret UPDATER_SIGNING_KEY: the full
+# text of the minisign secret key file whose public key is built into the app.
+# Only standard GitHub-hosted runners are used (free and unlimited for a public
+# repository).
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and smoke test only, no release (a manual run can only be a dry run)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Tag matches the crate version
+      - name: Manual runs are dry runs
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+        run: |
+          echo "::error::Releases are made by pushing a tag; a manual run can only be a dry run."
+          exit 1
+
+      - name: Version, and the tag matches the crate version
+        id: version
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           python3 - <<'PY'
           import os, sys, tomllib
@@ -36,33 +67,190 @@ jobs:
               if isinstance(version, dict) and version.get("workspace"):
                   version = workspace_version
               versions[crate] = version
-          wrong = {name: v for name, v in versions.items() if tag != f"v{v}"}
-          if wrong:
-              print(f"::error::The tag is {tag} but the crate versions are {versions}.")
-              sys.exit(1)
-          print(f"Tag {tag} matches version {workspace_version}")
+          if tag:
+              wrong = {name: v for name, v in versions.items() if tag != f"v{v}"}
+              if wrong:
+                  print(f"::error::The tag is {tag} but the crate versions are {versions}.")
+                  sys.exit(1)
+              print(f"Tag {tag} matches version {workspace_version}")
+          else:
+              tag = f"v{workspace_version}"
+              print(f"Dry run for {tag}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={workspace_version}\ntag={tag}\n")
           PY
 
-      - name: Signing key is configured
-        env:
-          UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
-        run: |
-          if [ -z "$UPDATER_SIGNING_KEY" ]; then
-            echo "::error::The repository secret UPDATER_SIGNING_KEY is not set; the installer cannot be signed for the updater."
-            exit 1
-          fi
-
-  create-release:
+  build-windows-x64:
     needs: verify
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    outputs:
-      release_id: ${{ steps.create-release.outputs.result }}
-      tag_message: ${{ steps.create-release.outputs.tag_message }}
+    runs-on: windows-latest
+    timeout-minutes: 60
     steps:
-      - name: Create draft release
-        id: create-release
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
+      # The C runtime is linked statically so that the app starts on a Windows
+      # that has no Visual C++ redistributable installed.
+      - name: Build the app
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p ffxiv-timeline
+
+      - name: Build the installer
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: ./installer/build.ps1 -Arch x64 -Version $env:VERSION
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-x64
+          path: installer/build/out/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows-arm64:
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: arm64
+
+      - name: Build the app
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p ffxiv-timeline --target aarch64-pc-windows-msvc
+
+      - name: Build the installer
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: ./installer/build.ps1 -Arch arm64 -Version $env:VERSION
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-arm64
+          path: installer/build/out/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      # The smoke test job needs the bare executable.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-windows-arm64
+          path: target/aarch64-pc-windows-msvc/release/ffxiv-timeline.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  # Starts the ARM64 build on a native ARM64 Windows machine.
+  smoke-windows-arm64:
+    needs: build-windows-arm64
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: exe-windows-arm64
+          path: exe
+
+      - name: Start the app and take a screenshot
+        run: ./scripts/smoke-windows.ps1 -Exe exe/ffxiv-timeline.exe -Shot shots/windows-arm64.png -Fixture crates/core/tests/fixtures/v2_sample_plan.fftl
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-windows-arm64
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build-linux:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          # Experimental: built and smoke tested, never run on real hardware.
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    name: build-linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - run: bash scripts/linux-deps.sh smoke
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Build the app
+        run: cargo build --release --locked -p ffxiv-timeline
+
+      - name: Build the AppImage
+        run: bash scripts/build-appimage.sh --version "$VERSION" --out dist
+
+      - name: Build the tarball
+        run: bash scripts/build-tarball.sh --version "$VERSION" --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Start the AppImage on a virtual screen and take a screenshot
+        run: bash scripts/smoke-linux.sh "dist/FFXIV-Timeline_${VERSION}_${{ matrix.arch }}.AppImage" shots/linux-${{ matrix.arch }}.png crates/core/tests/fixtures/v2_sample_plan.fftl
+
+      - name: Check the desktop file
+        run: desktop-file-validate installer/linux/app.ffxivtimeline.desktop
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-linux-${{ matrix.arch }}
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The only job that reads the signing secret. It signs every installer and
+  # AppImage and writes the merged update manifest. Releases only.
+  sign:
+    if: github.event_name == 'push'
+    needs: [verify, build-windows-x64, build-windows-arm64, smoke-windows-arm64, build-linux]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: unsigned-*
+          merge-multiple: true
+          path: assets
+
+      - name: Release notes from the tag message
+        id: notes
         uses: actions/github-script@v9
         with:
           script: |
@@ -83,75 +271,80 @@ jobs:
                 .replace(/-----BEGIN (SSH|PGP) SIGNATURE-----[\s\S]*-----END \1 SIGNATURE-----\s*$/, '')
                 .trim()
             }
-            core.setOutput('tag_message', message)
+            require('fs').writeFileSync(process.env.RUNNER_TEMP + '/release-notes.txt', message)
+
+      # minisign 0.12, the same version the Windows signing script uses.
+      - name: Install minisign
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/minisign.tar.gz" https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
+          echo "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP"
+          echo "MINISIGN=$RUNNER_TEMP/minisign-linux/x86_64/minisign" >> "$GITHUB_ENV"
+
+      - name: Sign the assets and write the update manifest
+        env:
+          UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATER_SIGNING_KEY" ]; then
+            echo "::error::The repository secret UPDATER_SIGNING_KEY is not set; the assets cannot be signed for the updater."
+            exit 1
+          fi
+          python3 scripts/sign-release.py --dir assets --tag "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.txt" --repo "$GITHUB_REPOSITORY" \
+            --minisign "$MINISIGN"
+          (cd assets && sha256sum -- *.exe *.AppImage *.tar.gz > SHA256SUMS.txt)
+          cat assets/latest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-release
+          path: assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Creates the draft release and uploads the signed files. No secret here.
+  publish:
+    needs: [verify, sign]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-release
+          path: assets
+
+      - name: Create the draft release and upload the files
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require('fs')
+            const path = require('path')
+            const tag = context.ref.replace('refs/tags/', '')
+            const message = fs.readFileSync('assets/latest.json', 'utf8')
+            const notes = JSON.parse(message).notes
             const { data } = await github.rest.repos.createRelease({
               owner: context.repo.owner,
               repo: context.repo.repo,
               tag_name: tag,
               name: `FFXIV Timeline ${tag}`,
-              body: message,
+              body: notes,
               draft: true,
               prerelease: false,
             })
-            return data.id
-
-  build-windows:
-    needs: create-release
-    permissions:
-      contents: write
-    runs-on: windows-latest
-    env:
-      TAG: ${{ github.ref_name }}
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: swatinem/rust-cache@v2
-
-      # The C runtime is linked statically so that the app starts on a Windows
-      # that has no Visual C++ redistributable installed.
-      - name: Build the app
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked -p ffxiv-timeline
-
-      - name: Build the installer
-        run: |
-          $installer = ./installer/build.ps1 -Version $env:TAG | Select-Object -Last 1
-          "INSTALLER=$installer" >> $env:GITHUB_ENV
-
-      - name: Sign the installer and write the update manifest
-        env:
-          UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
-          RELEASE_NOTES: ${{ needs.create-release.outputs.tag_message }}
-        run: |
-          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.txt'
-          [System.IO.File]::WriteAllText($notes, $env:RELEASE_NOTES, (New-Object System.Text.UTF8Encoding $false))
-          ./installer/sign.ps1 -Installer $env:INSTALLER -Tag $env:TAG -NotesFile $notes -Repo $env:GITHUB_REPOSITORY
-          Get-Content installer/build/out/latest.json
-
-      - name: Upload to the release
-        uses: actions/github-script@v9
-        env:
-          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
-        with:
-          script: |
-            const fs = require('fs')
-            const path = require('path')
-            const dir = 'installer/build/out'
-            for (const name of fs.readdirSync(dir)) {
-              const data = fs.readFileSync(path.join(dir, name))
-              core.info(`Uploading ${name} (${data.length} bytes)`)
+            for (const name of fs.readdirSync('assets')) {
+              const data2 = fs.readFileSync(path.join('assets', name))
+              core.info(`Uploading ${name} (${data2.length} bytes)`)
               await github.rest.repos.uploadReleaseAsset({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                release_id: Number(process.env.RELEASE_ID),
+                release_id: data.id,
                 name,
-                data,
+                data: data2,
                 headers: {
                   'content-type': name.endsWith('.json') ? 'application/json' : 'application/octet-stream',
-                  'content-length': data.length,
+                  'content-length': data2.length,
                 },
               })
             }

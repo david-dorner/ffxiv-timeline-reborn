@@ -624,12 +624,12 @@ impl Render for RosterPanel {
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(px(12.))
                     .text_center()
-                    .font_family("Arial")
+                    .font_family(theme::FONT_FIELD)
                     .child(format_hp(committed))
                     .into_any_element()
             } else {
                 div()
-                    .font_family("Arial")
+                    .font_family(theme::FONT_FIELD)
                     .child(hp_field.clone())
                     .into_any_element()
             };
@@ -659,7 +659,7 @@ impl Render for RosterPanel {
                         "MND:",
                         mind_field_label(i),
                         div()
-                            .font_family("Arial")
+                            .font_family(theme::FONT_FIELD)
                             .child(mind_field.clone())
                             .into_any_element(),
                         Some(mind_field.read(cx).input().clone()),
@@ -680,7 +680,7 @@ impl Render for RosterPanel {
                     "STR:",
                     strength_field_hint(i),
                     div()
-                        .font_family("Arial")
+                        .font_family(theme::FONT_FIELD)
                         .child(strength_field.clone())
                         .into_any_element(),
                     Some(strength_field.read(cx).input().clone()),

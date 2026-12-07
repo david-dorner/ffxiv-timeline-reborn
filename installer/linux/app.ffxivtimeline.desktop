@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FFXIV Timeline Reborn
+GenericName=Raid Timeline Planner
+Comment=FFXIV raid timeline and mitigation planner
+Exec=ffxiv-timeline
+Icon=app.ffxivtimeline
+Terminal=false
+Categories=Utility;
+Keywords=FFXIV;FF14;Final Fantasy;raid;timeline;mitigation;
+StartupWMClass=app.ffxivtimeline

@@ -29,12 +29,15 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             ui::perf::stage("run");
+            #[cfg(not(target_os = "windows"))]
+            assets::register_fonts(cx);
             app::locale::install_system_locale();
             ui::init(cx);
             ui::perf::stage("ui-init");
             if !gallery {
                 app::state::AppState::init(cx);
                 app::update_check::start(cx);
+                app::dialogs::watch_backend(cx);
             }
             // Initial window size 1400x900, minimum 1000x700.
             let options = ui::window_options(cx, 1400., 900., size(px(1000.), px(700.)));

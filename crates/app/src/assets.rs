@@ -29,6 +29,24 @@ struct MitFiles;
 #[folder = "assets/icons"]
 struct IconFiles;
 
+#[cfg(not(target_os = "windows"))]
+#[derive(RustEmbed)]
+#[folder = "assets/fonts"]
+struct FontFiles;
+
+/// Registers the bundled UI and monospace fonts with the text system. Windows keeps its
+/// system fonts, so it skips this.
+#[cfg(not(target_os = "windows"))]
+pub fn register_fonts(cx: &gpui::App) {
+    let fonts: Vec<Cow<'static, [u8]>> = FontFiles::iter()
+        .filter(|name| name.ends_with(".ttf"))
+        .filter_map(|name| FontFiles::get(&name).map(|f| f.data))
+        .collect();
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        eprintln!("could not register the bundled fonts: {err:#}");
+    }
+}
+
 /// Register with `Application::new().with_assets(Assets)`.
 pub struct Assets;
 

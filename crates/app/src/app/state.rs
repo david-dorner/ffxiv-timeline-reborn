@@ -29,7 +29,7 @@ use ffxiv_timeline_core::{
     },
     logic::{
         canvas::slot_of_mit,
-        modal_state::{PendingUpdate, UpdateNoticeState},
+        modal_state::{update_popup_due, PendingUpdate, UpdateNoticeState},
         simple_grid::SeriesExpansion,
         simple_grid_columns::ColumnLayout,
         update_install::DownloadProgress,
@@ -74,6 +74,7 @@ const UNFOLD_BEFORE_JUMP: Duration = Duration::from_millis(60);
 
 mod documents;
 
+use crate::app::update_check::CURRENT_VERSION;
 use documents::DocumentState;
 pub use documents::{DocSource, LeaveAction};
 
@@ -991,8 +992,20 @@ impl AppState {
     /// this version was declined.
     pub fn found_update(&mut self, pending: PendingUpdate, cx: &mut Context<Self>) {
         let declined = self.declined_update.version.clone();
+        let popup_due = update_popup_due(
+            self.app_settings
+                .options
+                .update_popup_shown_for_version
+                .as_deref(),
+            CURRENT_VERSION,
+        );
         self.update_notice
-            .found_update(pending, declined.as_deref());
+            .found_update(pending, declined.as_deref(), popup_due);
+        if self.update_notice.is_open && popup_due {
+            self.update_app_settings(cx, |s| {
+                s.options.update_popup_shown_for_version = Some(CURRENT_VERSION.to_string());
+            });
+        }
         cx.notify();
     }
 

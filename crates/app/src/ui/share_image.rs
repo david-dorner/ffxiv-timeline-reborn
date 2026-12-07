@@ -2,9 +2,11 @@
 //!
 //! The capture renders the grid in a second, never-shown gpui window (`show: false`, so
 //! nothing ever appears on screen), sized to the whole grid regardless of the live scroll
-//! position, and reads the frame back with `Window::render_to_image` (the DirectX
-//! renderer's off-screen read-back, enabled through the `test-support` feature of
-//! `gpui-windows` in `Cargo.toml`).
+//! position, and reads the frame back with `Window::render_to_image`, enabled through the
+//! `test-support` feature of the platform crate in `Cargo.toml`. On Windows that is the
+//! DirectX renderer's read-back of the hidden window; on Linux a `show: false` window is an
+//! off-screen window drawn by the wgpu headless renderer (the patched `gpui-pre-linux`, see
+//! the workspace `Cargo.toml`), so nothing is mapped on the display server either.
 //!
 //! Pipeline (`capture`): open the hidden window -> draw once so the content reports its
 //! natural size -> resize the window to that size -> draw again -> read the frame back ->
@@ -251,8 +253,15 @@ async fn render(
     let tile = size(px(tile_w / platform_scale), px(tile_h / platform_scale));
     if !same_size(viewport, tile) {
         cx.update(|cx| {
-            cx.update_window(any, |_, window, _| window.resize(tile))
-                .ok();
+            cx.update_window(any, |_, window, cx| {
+                window.resize(tile);
+                // The Linux off-screen window resizes at once but has no event loop to
+                // report it, so the new size is taken over here.
+                if cfg!(target_os = "linux") {
+                    window.bounds_changed(cx);
+                }
+            })
+            .ok();
         });
         let start = std::time::Instant::now();
         while !same_size(viewport, tile) {

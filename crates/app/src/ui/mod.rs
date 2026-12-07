@@ -61,7 +61,9 @@ pub fn window_options(cx: &App, width: f32, height: f32, min: Size<gpui::Pixels>
             ))),
             titlebar,
             focus: false,
-            show: false,
+            // On Linux a hidden window is the input-less capture surface of the image export,
+            // so the switch only hides windows where an external driver can show them again.
+            show: cfg!(target_os = "linux"),
             kind: WindowKind::PopUp,
             window_min_size: Some(min),
             ..Default::default()
@@ -75,9 +77,29 @@ pub fn window_options(cx: &App, width: f32, height: f32, min: Size<gpui::Pixels>
             ))),
             titlebar,
             window_min_size: Some(min),
+            app_id: linux_app_id(),
+            icon: linux_window_icon(),
             ..Default::default()
         }
     }
+}
+
+/// The desktop-file id Linux window managers match the window against.
+fn linux_app_id() -> Option<String> {
+    cfg!(target_os = "linux").then(|| "app.ffxivtimeline".to_string())
+}
+
+/// The window icon (only X11 reads it; Wayland takes the icon from the desktop file).
+fn linux_window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    const PNG: &[u8] = include_bytes!(
+        "../../../../installer/linux/icons/hicolor/128x128/apps/app.ffxivtimeline.png"
+    );
+    image::load_from_memory(PNG)
+        .ok()
+        .map(|img| std::sync::Arc::new(img.to_rgba8()))
 }
 
 /// One-time setup for every app window: kit globals (`gpui_component::init`),

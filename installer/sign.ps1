@@ -3,6 +3,8 @@
   Signs the installer for the in-app updater and writes the update manifest.
 
 .DESCRIPTION
+  Windows x64 only: a release with ARM64 or Linux files is signed by
+  scripts/sign-release.py, because this manifest would hide those updates.
   Produces next to the installer:
     <installer>.sig   the minisign signature file, base64 encoded (one line)
     latest.json       the update manifest the app reads
@@ -36,6 +38,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+Write-Warning 'This script writes a manifest for Windows x64 only. Releases with other platforms are signed by scripts/sign-release.py.'
 
 $BuildDir = Join-Path $PSScriptRoot 'build'
 $MinisignVersion = '0.12'

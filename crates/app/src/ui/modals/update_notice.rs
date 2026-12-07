@@ -12,7 +12,8 @@
 //! in the Notice, checks its signature, saves, starts the installer and quits; a failure shows
 //! its reason in the Notice and enables the buttons again. A copy that is not the installed one
 //! cannot be updated that way: there the button opens the release page in the browser and then
-//! counts as a dismissal (the update stays deferred).
+//! counts as a dismissal (the update stays deferred). Off Windows that button says so ("Open
+//! release page"); on Linux only a self-replacing AppImage installs from the Notice.
 
 use gpui::{div, prelude::*, px, relative, Context, IntoElement, Render, Subscription, Window};
 use gpui_component::scroll::ScrollableElement as _;
@@ -185,6 +186,8 @@ impl Render for UpdateNoticeModal {
                 )
                 .label(if downloading {
                     "Downloading\u{2026}"
+                } else if !cfg!(windows) && !update_install::can_self_update() {
+                    "Open release page"
                 } else {
                     "Install and restart"
                 })
