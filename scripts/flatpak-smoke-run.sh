@@ -8,4 +8,5 @@ for v in FFXIV_TIMELINE_DATA_DIR FFXIV_TIMELINE_CLIPBOARD_DIR FFXIV_TIMELINE_DIA
          FFXIV_TIMELINE_DIALOG_PATH FFXIV_TIMELINE_OPEN; do
   [ -z "${!v:-}" ] || args+=("--env=$v=${!v}")
 done
-exec flatpak run --user --filesystem="$SMOKE_TMP" --filesystem="$(dirname "$FFXIV_TIMELINE_DIALOG_PATH")" \n  "${args[@]}" io.github.david_dorner.FFXIVTimelineReborn
+exec flatpak run --user --filesystem="$SMOKE_TMP" --filesystem="$(dirname "$FFXIV_TIMELINE_DIALOG_PATH")" \
+  "${args[@]}" io.github.david_dorner.FFXIVTimelineReborn
