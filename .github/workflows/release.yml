@@ -220,6 +220,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: TEMP diagnose blank screen
+        continue-on-error: true
+        run: |
+          i=0
+          for cand in MESA_VK_WSI_DEBUG=sw MESA_VK_WSI_DEBUG=sw,noshm MESA_VK_WSI_DEBUG=linear MESA_VK_WSI_DEBUG=buffer LP_NUM_THREADS=1 WGPU_BACKEND=vulkan; do
+            i=$((i+1))
+            echo "=== $cand"
+            env "$cand" bash scripts/smoke-linux.sh "dist/FFXIV-Timeline_${VERSION}_${{ matrix.arch }}.AppImage" "shots/diag$i-${{ matrix.arch }}.png" crates/core/tests/fixtures/v2_sample_plan.fftl 2>&1 | grep -E "colours|blank" || true
+          done
+
       - name: Start the AppImage on a virtual screen and take a screenshot
         run: bash scripts/smoke-linux.sh "dist/FFXIV-Timeline_${VERSION}_${{ matrix.arch }}.AppImage" shots/linux-${{ matrix.arch }}.png crates/core/tests/fixtures/v2_sample_plan.fftl
 
