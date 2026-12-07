@@ -115,14 +115,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # The smoke test job needs the bare executable.
-      - uses: actions/upload-artifact@v4
-        with:
-          name: exe-windows-x64
-          path: target/release/ffxiv-timeline.exe
-          if-no-files-found: error
-          retention-days: 1
-
   smoke-windows-x64:
     needs: build-windows-x64
     runs-on: windows-latest
@@ -132,11 +124,27 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: exe-windows-x64
-          path: exe
+          name: unsigned-windows-x64
+          path: installer
 
-      - name: Start the app and take a screenshot
-        run: ./scripts/smoke-windows.ps1 -Exe exe/ffxiv-timeline.exe -Shot shots/windows-x64.png -Fixture crates/core/tests/fixtures/v2_sample_plan.fftl
+      # Runs the real installer silently into a temporary folder (it installs
+      # per user, needs no admin rights and does not start the app).
+      - name: Install with the installer
+        run: |
+          $setup = Get-ChildItem installer -Filter 'FFXIV-Timeline_*_x64-setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'The installer was not downloaded.' }
+          $dir = Join-Path $env:RUNNER_TEMP 'ffxiv-timeline-installed'
+          # /D= must be the last argument and must not be quoted.
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$dir" -Wait -PassThru
+          Write-Host "Installer exit code $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "The installer failed with exit code $($p.ExitCode)." }
+          $exe = Join-Path $dir 'ffxiv-timeline.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { Get-ChildItem $dir -ErrorAction SilentlyContinue; throw "ffxiv-timeline.exe is not in $dir." }
+          Write-Host "Installed: $exe ($((Get-Item $exe).Length) bytes)"
+          "INSTALLED_EXE=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Start the installed app and take a screenshot
+        run: ./scripts/smoke-windows.ps1 -Exe $env:INSTALLED_EXE -Shot shots/windows-x64.png -Fixture crates/core/tests/fixtures/v2_sample_plan.fftl
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -178,15 +186,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # The smoke test job needs the bare executable.
-      - uses: actions/upload-artifact@v4
-        with:
-          name: exe-windows-arm64
-          path: target/aarch64-pc-windows-msvc/release/ffxiv-timeline.exe
-          if-no-files-found: error
-          retention-days: 1
-
-  # Starts the ARM64 build on a native ARM64 Windows machine.
+  # Installs the ARM64 installer and starts the app on a native ARM64 Windows
+  # machine.
   smoke-windows-arm64:
     needs: build-windows-arm64
     runs-on: windows-11-arm
@@ -196,11 +197,27 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: exe-windows-arm64
-          path: exe
+          name: unsigned-windows-arm64
+          path: installer
 
-      - name: Start the app and take a screenshot
-        run: ./scripts/smoke-windows.ps1 -Exe exe/ffxiv-timeline.exe -Shot shots/windows-arm64.png -Fixture crates/core/tests/fixtures/v2_sample_plan.fftl
+      # Runs the real installer silently into a temporary folder (it installs
+      # per user, needs no admin rights and does not start the app).
+      - name: Install with the installer
+        run: |
+          $setup = Get-ChildItem installer -Filter 'FFXIV-Timeline_*_arm64-setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'The installer was not downloaded.' }
+          $dir = Join-Path $env:RUNNER_TEMP 'ffxiv-timeline-installed'
+          # /D= must be the last argument and must not be quoted.
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$dir" -Wait -PassThru
+          Write-Host "Installer exit code $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "The installer failed with exit code $($p.ExitCode)." }
+          $exe = Join-Path $dir 'ffxiv-timeline.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { Get-ChildItem $dir -ErrorAction SilentlyContinue; throw "ffxiv-timeline.exe is not in $dir." }
+          Write-Host "Installed: $exe ($((Get-Item $exe).Length) bytes)"
+          "INSTALLED_EXE=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Start the installed app and take a screenshot
+        run: ./scripts/smoke-windows.ps1 -Exe $env:INSTALLED_EXE -Shot shots/windows-arm64.png -Fixture crates/core/tests/fixtures/v2_sample_plan.fftl
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -218,7 +235,7 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-22.04
-          # Experimental: built and smoke tested, never run on real hardware.
+          # Built and smoke tested natively on the ubuntu-22.04-arm runners.
           - arch: aarch64
             runner: ubuntu-22.04-arm
     name: build-linux-${{ matrix.arch }}
@@ -256,6 +273,25 @@ jobs:
 
       - name: Check the desktop file
         run: desktop-file-validate installer/linux/app.ffxivtimeline.desktop
+
+      - name: Check the tarball
+        run: |
+          work="$(mktemp -d)"
+          tar -xzf "dist/FFXIV-Timeline_${VERSION}_linux-${{ matrix.arch }}.tar.gz" -C "$work"
+          dir="$work/FFXIV-Timeline_${VERSION}_linux-${{ matrix.arch }}"
+          test -x "$dir/ffxiv-timeline"
+          file "$dir/ffxiv-timeline"
+          ldd "$dir/ffxiv-timeline"
+          if ldd "$dir/ffxiv-timeline" | grep -q 'not found'; then
+            echo "::error::The tarball binary has unresolved libraries."
+            exit 1
+          fi
+          PREFIX="$RUNNER_TEMP/p" sh "$dir/install.sh"
+          test -x "$RUNNER_TEMP/p/bin/ffxiv-timeline"
+          test -f "$RUNNER_TEMP/p/share/applications/app.ffxivtimeline.desktop"
+          test -f "$RUNNER_TEMP/p/share/metainfo/app.ffxivtimeline.metainfo.xml"
+          find "$RUNNER_TEMP/p/share/icons" -type f | head -3
+          echo "Tarball OK"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -337,6 +373,82 @@ jobs:
           path: assets/*
           if-no-files-found: error
           retention-days: 7
+
+  # Dry runs only: runs the signing script with a throwaway key, so the
+  # signing code path is exercised without the real secret.
+  sign-test:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [verify, build-windows-x64, smoke-windows-x64, build-windows-arm64, smoke-windows-arm64, build-linux]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: unsigned-*
+          merge-multiple: true
+          path: assets
+
+      # minisign 0.12, the same version the Windows signing script uses.
+      - name: Install minisign
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/minisign.tar.gz" https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
+          echo "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP"
+          echo "MINISIGN=$RUNNER_TEMP/minisign-linux/x86_64/minisign" >> "$GITHUB_ENV"
+
+      - name: Make a throwaway key
+        run: |
+          "$MINISIGN" -G -W -p "$RUNNER_TEMP/test.pub" -s "$RUNNER_TEMP/test.key"
+          echo "Release notes of the signing dry run." > "$RUNNER_TEMP/release-notes.txt"
+
+      - name: Sign the assets and write the update manifest
+        run: |
+          pub="$(tail -n 1 "$RUNNER_TEMP/test.pub")"
+          python3 scripts/sign-release.py --dir assets --tag "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.txt" --repo "$GITHUB_REPOSITORY" \
+            --minisign "$MINISIGN" --key-file "$RUNNER_TEMP/test.key" --public-key "$pub"
+          (cd assets && sha256sum -- *.exe *.AppImage *.tar.gz > SHA256SUMS.txt)
+          cat assets/latest.json
+          ls -l assets
+
+      - name: Check the signatures and the manifest
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, pathlib, subprocess, sys
+
+          assets = pathlib.Path("assets")
+          pub = pathlib.Path(os.environ["RUNNER_TEMP"], "test.pub").read_text().splitlines()[-1]
+          manifest = json.loads((assets / "latest.json").read_text())
+          expected = {"windows-x86_64", "windows-aarch64", "linux-x86_64", "linux-aarch64"}
+          if set(manifest["platforms"]) != expected:
+              sys.exit(f"Unexpected platforms: {sorted(manifest['platforms'])}")
+          sigs = sorted(assets.glob("*.sig"))
+          if len(sigs) != 4:
+              sys.exit(f"Expected 4 .sig files, found {len(sigs)}")
+          for sig in sigs:
+              name = sig.name[:-4]
+              minisig = assets / (name + ".check.minisig")
+              minisig.write_bytes(base64.b64decode(sig.read_text()))
+              done = subprocess.run([os.environ["MINISIGN"], "-V", "-P", pub, "-x", str(minisig), "-m", str(assets / name)],
+                                    capture_output=True, text=True)
+              print(done.stdout.strip(), done.stderr.strip())
+              if done.returncode != 0:
+                  sys.exit(f"{name} does not verify")
+              if f"file:{name}" not in done.stdout:
+                  sys.exit(f"{name}: the trusted comment is not file:{name}")
+              minisig.unlink()
+          for key, entry in manifest["platforms"].items():
+              if not entry["url"].endswith("/" + os.environ["TAG"] + "/" + entry["url"].rsplit("/", 1)[1]):
+                  sys.exit(f"{key}: the URL does not name the tag")
+          print(f"{len(sigs)} signatures verified, {len(manifest['platforms'])} platforms in latest.json")
+          PY
+          (cd assets && sha256sum -c SHA256SUMS.txt)
 
   # Creates the draft release and uploads the signed files. No secret here.
   publish:

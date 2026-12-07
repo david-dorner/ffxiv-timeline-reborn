@@ -71,8 +71,7 @@ jobs:
 
       - run: cargo test --workspace --locked
 
-  # Linux on ARM is experimental: it is built and tested, but nobody has run it
-  # on real hardware yet.
+  # Built and tested natively on the ubuntu-22.04-arm runners.
   check-linux-aarch64:
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 60
