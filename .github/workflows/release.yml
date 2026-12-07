@@ -115,6 +115,37 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # The smoke test job needs the bare executable.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-windows-x64
+          path: target/release/ffxiv-timeline.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke-windows-x64:
+    needs: build-windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: exe-windows-x64
+          path: exe
+
+      - name: Start the app and take a screenshot
+        run: ./scripts/smoke-windows.ps1 -Exe exe/ffxiv-timeline.exe -Shot shots/windows-x64.png -Fixture crates/core/tests/fixtures/v2_sample_plan.fftl
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-windows-x64
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 14
+
   build-windows-arm64:
     needs: verify
     runs-on: windows-latest
@@ -238,7 +269,7 @@ jobs:
   # AppImage and writes the merged update manifest. Releases only.
   sign:
     if: github.event_name == 'push'
-    needs: [verify, build-windows-x64, build-windows-arm64, smoke-windows-arm64, build-linux]
+    needs: [verify, build-windows-x64, smoke-windows-x64, build-windows-arm64, smoke-windows-arm64, build-linux]
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
