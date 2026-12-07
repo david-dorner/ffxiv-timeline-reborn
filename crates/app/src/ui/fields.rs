@@ -846,6 +846,25 @@ pub fn is_text_editing(window: &Window) -> bool {
     is_text_editing_in(&window.context_stack())
 }
 
+/// The Ctrl+Shift+Z redo chord for text inputs. The kit binds Ctrl+Z / Ctrl+Y on
+/// non-macOS platforms (Cmd+Shift+Z on macOS), so without this a field redoes only with
+/// Ctrl+Y while the timeline-wide redo accepts both.
+fn input_key_bindings() -> Vec<gpui::KeyBinding> {
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    vec![gpui::KeyBinding::new(
+        "ctrl-shift-z",
+        gpui_component::input::Redo,
+        Some("Input"),
+    )]
+}
+
+/// Registers [`input_key_bindings`]. Call it once after `gpui_component::init`.
+pub fn bind_input_keys(cx: &mut App) {
+    cx.bind_keys(input_key_bindings());
+}
+
 /// [`is_text_editing`] for a key-context stack you already have (the `context_stack` of
 /// the `KeystrokeEvent` an interceptor receives).
 pub fn is_text_editing_in(stack: &[KeyContext]) -> bool {
@@ -885,4 +904,23 @@ pub fn field_label(text: impl Into<gpui::SharedString>) -> gpui::Div {
         .line_height(theme::line_height(0.0, 0.78))
         .text_color(rgb_hex(theme::TEXT_LABEL))
         .child(text.into())
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use gpui::{Keymap, Keystroke};
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ctrl_shift_z_redoes_inside_an_input_only() {
+        let keymap = Keymap::new(input_key_bindings());
+        let chord = [Keystroke::parse("ctrl-shift-z").unwrap()];
+        let input = [KeyContext::parse("Input").unwrap()];
+        let (found, _) = keymap.bindings_for_input(&chord, &input);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].action().partial_eq(&gpui_component::input::Redo));
+        let (outside, _) = keymap.bindings_for_input(&chord, &[]);
+        assert!(outside.is_empty());
+    }
 }

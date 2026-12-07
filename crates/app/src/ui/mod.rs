@@ -108,6 +108,7 @@ fn linux_window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 /// `ReducedMotion::Continue`).
 pub fn init(cx: &mut App) {
     gpui_component::init(cx);
+    fields::bind_input_keys(cx);
     theme::install(cx);
     gpui_base::set_reduce_motion_preference(gpui_base::ReduceMotionPreference::Reduce, cx);
 }
