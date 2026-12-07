@@ -43,6 +43,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # tomllib needs Python 3.11; ubuntu-22.04 ships 3.10.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Manual runs are dry runs
         if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
         run: |
