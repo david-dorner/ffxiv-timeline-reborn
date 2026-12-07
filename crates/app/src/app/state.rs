@@ -16,10 +16,12 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
+use futures::channel::oneshot;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Task};
 
 use ffxiv_timeline_core::{
@@ -75,6 +77,7 @@ const UNFOLD_BEFORE_JUMP: Duration = Duration::from_millis(60);
 mod documents;
 
 use crate::app::update_check::CURRENT_VERSION;
+use crate::ui::modals::file_dialog::FileSpec;
 use documents::DocumentState;
 pub use documents::{DocSource, LeaveAction};
 
@@ -100,6 +103,12 @@ pub enum ModalKind {
     /// The question shown before leaving an external file with unsaved changes.
     UnsavedChanges,
 }
+
+/// What the built-in file dialog shows and the channel its answer is sent through.
+pub type FileDialogRequest = (
+    FileSpec,
+    Rc<RefCell<Option<oneshot::Sender<Option<PathBuf>>>>>,
+);
 
 /// What store actions need besides the store itself (the Job HP defaults are passed in).
 pub struct EditContext<'a> {
@@ -229,6 +238,8 @@ pub struct AppState {
     view: ViewSettings,
     modal: Option<ModalKind>,
     update_notice: UpdateNoticeState,
+    /// The built-in file dialog and where its answer goes, while it is open.
+    file_dialog: Option<FileDialogRequest>,
     popover_pickers: HashSet<EntityId>,
     mit_jump: Option<MitJump>,
     /// Grows with every `select_boss_instance` (re-selecting the same boss still counts),
@@ -277,6 +288,7 @@ impl AppState {
             view: ViewSettings::default(),
             modal: None,
             update_notice: UpdateNoticeState::default(),
+            file_dialog: None,
             popover_pickers: HashSet::new(),
             mit_jump: None,
             boss_selection_serial: 0,
@@ -937,7 +949,17 @@ impl AppState {
     /// True while a modal or the Update Notice covers the window: pointer and wheel input
     /// belongs to its backdrop, not to the screens underneath.
     pub fn modal_layer_open(&self) -> bool {
-        self.modal.is_some() || self.update_notice.is_open
+        self.modal.is_some() || self.update_notice.is_open || self.file_dialog.is_some()
+    }
+
+    /// Shows the built-in file dialog (or closes it with `None`).
+    pub fn set_file_dialog(&mut self, request: Option<FileDialogRequest>, cx: &mut Context<Self>) {
+        self.file_dialog = request;
+        cx.notify();
+    }
+
+    pub fn file_dialog(&self) -> Option<&FileDialogRequest> {
+        self.file_dialog.as_ref()
     }
 
     /// Opens a modal. Opening a modal while another is open replaces it.

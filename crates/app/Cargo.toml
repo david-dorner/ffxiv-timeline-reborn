@@ -14,6 +14,7 @@ gpui-base = "0.12"
 rust-embed = { version = "8", features = ["debug-embed"] }
 gpui-platform = { package = "gpui-pre-platform", version = "0.3.15" }
 gpui-kit-assets = "0.12"
+futures = { version = "0.3", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Linux: rustls (no system OpenSSL needed); Wayland and X11 are both compiled in and gpui

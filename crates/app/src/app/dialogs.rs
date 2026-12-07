@@ -13,12 +13,14 @@
 //! request is appended to `dialog-log.txt` in `FFXIV_TIMELINE_DATA_DIR` (when set) so
 //! titles and texts can be verified.
 
-use std::{future::Future, io::Write as _, path::PathBuf};
+use std::{cell::RefCell, future::Future, io::Write as _, path::PathBuf, rc::Rc};
 
-use gpui::Window;
+use gpui::{AsyncApp, Window};
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use ffxiv_timeline_core::persistence::storage::FileFilter;
+
+use crate::{app::state::AppState, ui::modals::file_dialog::FileSpec};
 
 /// The severity icon of a message or confirm dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +47,7 @@ struct Scripted {
 fn scripted() -> Option<Scripted> {
     let answer = std::env::var("FFXIV_TIMELINE_DIALOG_ANSWER").ok();
     let path = std::env::var_os("FFXIV_TIMELINE_DIALOG_PATH").map(PathBuf::from);
-    if answer.is_none() && path.is_none() {
+    if force_builtin() || (answer.is_none() && path.is_none()) {
         return None;
     }
     Some(Scripted {
@@ -71,24 +73,22 @@ fn log(line: &str) {
     }
 }
 
+thread_local! {
+    /// The handle the built-in file dialog is raised through (set on the main thread,
+    /// where the dialog futures run).
+    static HANDLE: std::cell::RefCell<Option<AsyncApp>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Linux: rfd only has the xdg-desktop-portal backend (with a zenity fallback) and reports a
 /// backend that cannot show a dialog solely as an error record through `log`, answering
-/// `None` just like a cancelled dialog. This watches for that record so the app can tell
-/// the user that a file-chooser portal is missing.
+/// `None` just like a cancelled dialog. This watches for that record so the app can show
+/// its own file dialog instead.
 #[cfg(target_os = "linux")]
 mod portal {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use gpui::{App, AsyncApp};
-
     /// Set when the last file dialog could not be shown at all.
     static FAILED: AtomicBool = AtomicBool::new(false);
-
-    thread_local! {
-        /// The handle the notice is raised through (set on the main thread, where the
-        /// dialog futures run).
-        static HANDLE: std::cell::RefCell<Option<AsyncApp>> = const { std::cell::RefCell::new(None) };
-    }
 
     struct Watcher;
 
@@ -107,9 +107,7 @@ mod portal {
         fn flush(&self) {}
     }
 
-    /// Starts watching the dialog backend; `cx` is where the notice is shown.
-    pub fn install(cx: &App) {
-        HANDLE.with(|h| *h.borrow_mut() = Some(cx.to_async()));
+    pub fn install() {
         // Another logger may already be installed; then failures simply go unnoticed.
         if log::set_logger(&Watcher).is_ok() {
             log::set_max_level(log::LevelFilter::Error);
@@ -120,50 +118,56 @@ mod portal {
         FAILED.store(false, Ordering::SeqCst);
     }
 
-    /// After a dialog answered nothing: tells the user when the backend was the reason.
-    pub fn report_if_failed() {
-        if !FAILED.swap(false, Ordering::SeqCst) {
-            return;
-        }
-        let Some(cx) = HANDLE.with(|h| h.borrow().clone()) else {
-            return;
-        };
-        cx.update(|cx| {
-            let lines = vec![
-                "No file dialog could be opened".to_string(),
-                concat!(
-                    "A desktop file-chooser portal is required: install xdg-desktop-portal ",
-                    "together with a GTK or KDE backend (xdg-desktop-portal-gtk or ",
-                    "xdg-desktop-portal-kde) and make sure it is running."
-                )
-                .to_string(),
-            ];
-            crate::app::state::AppState::get(cx)
-                .update(cx, |s, cx| s.set_upgrade_notice(Some(lines), cx));
-        });
+    /// True when the last dialog failed for lack of a backend.
+    pub fn take_failed() -> bool {
+        FAILED.swap(false, Ordering::SeqCst)
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod portal {
-    use gpui::App;
-
-    pub fn install(_cx: &App) {}
+    pub fn install() {}
     pub fn reset() {}
-    pub fn report_if_failed() {}
+    pub fn take_failed() -> bool {
+        false
+    }
 }
 
-/// Starts watching for a dialog backend that cannot show file dialogs (Linux only).
+/// Starts watching for a dialog backend that cannot show file dialogs (Linux only) and
+/// remembers where the built-in dialog is shown.
 pub fn watch_backend(cx: &gpui::App) {
-    portal::install(cx);
+    HANDLE.with(|h| *h.borrow_mut() = Some(cx.to_async()));
+    portal::install();
 }
 
-/// Awaits a native file dialog; an answer of `None` for a missing backend raises the notice.
-async fn run_file_dialog(dialog: impl Future<Output = Option<rfd::FileHandle>>) -> Option<PathBuf> {
+/// `FFXIV_TIMELINE_FALLBACK_DIALOG=1` skips the system file dialogs and the scripted
+/// answers, so the built-in dialog shows (for testing).
+fn force_builtin() -> bool {
+    std::env::var_os("FFXIV_TIMELINE_FALLBACK_DIALOG").is_some()
+}
+
+/// Shows the built-in file dialog over the window and waits for its answer.
+async fn builtin_file_dialog(spec: FileSpec) -> Option<PathBuf> {
+    let cx = HANDLE.with(|h| h.borrow().clone())?;
+    let (reply, answer) = futures::channel::oneshot::channel();
+    cx.update(|cx| {
+        AppState::get(cx).update(cx, |s, cx| {
+            s.set_file_dialog(Some((spec, Rc::new(RefCell::new(Some(reply))))), cx)
+        });
+    });
+    answer.await.ok().flatten()
+}
+
+/// Awaits a native file dialog; when the system has no file chooser at all the built-in
+/// dialog answers instead.
+async fn run_file_dialog(
+    dialog: impl Future<Output = Option<rfd::FileHandle>>,
+    spec: FileSpec,
+) -> Option<PathBuf> {
     portal::reset();
     let picked = dialog.await.map(|h| h.path().to_path_buf());
-    if picked.is_none() {
-        portal::report_if_failed();
+    if picked.is_none() && portal::take_failed() {
+        return builtin_file_dialog(spec).await;
     }
     picked
 }
@@ -177,7 +181,13 @@ pub fn pick_file(
 ) -> impl Future<Output = Option<PathBuf>> {
     log(&format!("pick_file title={title:?} filter={}", filter.name));
     let script = scripted();
-    let native = script.is_none().then(|| {
+    let spec = FileSpec {
+        save: false,
+        title: title.to_string(),
+        file_name: String::new(),
+        extensions: filter.extensions,
+    };
+    let native = (script.is_none() && !force_builtin()).then(|| {
         AsyncFileDialog::new()
             .set_title(title)
             .add_filter(filter.name, filter.extensions)
@@ -185,9 +195,10 @@ pub fn pick_file(
             .pick_file()
     });
     async move {
-        match native {
-            Some(dialog) => run_file_dialog(dialog).await,
-            None => script.and_then(|s| s.path),
+        match (native, script) {
+            (Some(dialog), _) => run_file_dialog(dialog, spec).await,
+            (None, Some(script)) => script.path,
+            (None, None) => builtin_file_dialog(spec).await,
         }
     }
 }
@@ -205,7 +216,13 @@ pub fn save_file(
         filter.name
     ));
     let script = scripted();
-    let native = script.is_none().then(|| {
+    let spec = FileSpec {
+        save: true,
+        title: title.to_string(),
+        file_name: default_name.to_string(),
+        extensions: filter.extensions,
+    };
+    let native = (script.is_none() && !force_builtin()).then(|| {
         AsyncFileDialog::new()
             .set_title(title)
             .set_file_name(default_name)
@@ -214,9 +231,10 @@ pub fn save_file(
             .save_file()
     });
     async move {
-        match native {
-            Some(dialog) => run_file_dialog(dialog).await,
-            None => script.and_then(|s| s.path),
+        match (native, script) {
+            (Some(dialog), _) => run_file_dialog(dialog, spec).await,
+            (None, Some(script)) => script.path,
+            (None, None) => builtin_file_dialog(spec).await,
         }
     }
 }

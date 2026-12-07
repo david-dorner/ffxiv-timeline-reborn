@@ -39,6 +39,7 @@ use crate::ui::{
         app_settings::AppSettingsModal,
         clear_timeline::ClearTimelineModal,
         delete_boss_type::DeleteBossTypeModal,
+        file_dialog::{FileDialogEvent, FileDialogModal},
         help::{HelpModal, HelpPage},
         job_defaults::JobDefaultsModal,
         mit_lane_layout::MitLaneLayoutModal,
@@ -78,6 +79,8 @@ pub struct AppRoot {
     editor: Option<EditorScreen>,
     modal: Option<(ModalKind, AnyView)>,
     update_notice: Option<AnyView>,
+    /// The built-in file dialog, above every other layer.
+    file_dialog: Option<(Entity<FileDialogModal>, Subscription)>,
     _subs: Vec<Subscription>,
 }
 
@@ -133,6 +136,7 @@ impl AppRoot {
             editor: None,
             modal: None,
             update_notice: None,
+            file_dialog: None,
             _subs: vec![sub, appearance_sub],
         }
     }
@@ -374,6 +378,22 @@ impl Render for AppRoot {
             }
         }
 
+        let file_dialog = self.state.read(cx).file_dialog().cloned();
+        match (file_dialog, &self.file_dialog) {
+            (None, _) => self.file_dialog = None,
+            (Some((spec, reply)), None) => {
+                if let Some(reply) = reply.borrow_mut().take() {
+                    let modal = cx.new(|cx| FileDialogModal::new(spec, reply, window, cx));
+                    let sub = cx.subscribe(&modal, |this, _, _: &FileDialogEvent, cx| {
+                        this.file_dialog = None;
+                        this.state.update(cx, |s, cx| s.set_file_dialog(None, cx));
+                    });
+                    self.file_dialog = Some((modal, sub));
+                }
+            }
+            (Some(_), Some(_)) => {}
+        }
+
         let body: AnyElement = match (&self.editor, &self.wizard) {
             (Some(screen), _) => {
                 if let Some(name) = name {
@@ -419,7 +439,8 @@ impl Render for AppRoot {
                     })
                 }))
                 .children(self.modal.as_ref().map(|(_, view)| view.clone()))
-                .children(self.update_notice.clone()),
+                .children(self.update_notice.clone())
+                .children(self.file_dialog.as_ref().map(|(modal, _)| modal.clone())),
         )
         .into_any_element()
     }
