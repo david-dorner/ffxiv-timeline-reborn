@@ -41,6 +41,9 @@ if ! kill -0 \$pid 2>/dev/null; then
   exit 1
 fi
 import -window root "$shot"
+import -window "\$(xdotool search --onlyvisible --name "FFXIV Timeline" | tail -n 1)" "$base-window.png" || true
+xwininfo -root -tree >&2 || true
+vulkaninfo --summary >&2 || true
 # Simple view and Save as PNG: click the toggle and the button (positions are
 # relative to the window, tuned for its default size).
 win=\$(xdotool search --onlyvisible --name "FFXIV Timeline" | tail -n 1)
