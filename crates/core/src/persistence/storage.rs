@@ -90,7 +90,8 @@ impl From<TimelineFileError> for StorageError {
 ///
 /// * Windows: `%APPDATA%\app.ffxivtimeline` (Roaming, `FOLDERID_RoamingAppData`)
 /// * macOS: `~/Library/Application Support/app.ffxivtimeline`
-/// * Linux: `$XDG_DATA_HOME/app.ffxivtimeline` or `~/.local/share/app.ffxivtimeline`
+/// * Linux: `$XDG_DATA_HOME/io.github.david_dorner.FFXIVTimelineReborn` or
+///   `~/.local/share/io.github.david_dorner.FFXIVTimelineReborn`
 ///
 /// `None` only when the platform has no data directory.
 pub fn default_app_data_dir() -> Option<PathBuf> {

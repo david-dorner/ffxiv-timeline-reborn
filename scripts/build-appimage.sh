@@ -60,12 +60,12 @@ appdir="$work/FFXIV-Timeline.AppDir"
 lin="$root/installer/linux"
 install -Dm755 "$binary" "$appdir/usr/bin/ffxiv-timeline"
 if command -v strip >/dev/null; then strip "$appdir/usr/bin/ffxiv-timeline" || true; fi
-install -Dm644 "$lin/app.ffxivtimeline.desktop" "$appdir/usr/share/applications/app.ffxivtimeline.desktop"
-install -Dm644 "$lin/app.ffxivtimeline.desktop" "$appdir/app.ffxivtimeline.desktop"
-install -Dm644 "$lin/app.ffxivtimeline.metainfo.xml" "$appdir/usr/share/metainfo/app.ffxivtimeline.appdata.xml"
+install -Dm644 "$lin/io.github.david_dorner.FFXIVTimelineReborn.desktop" "$appdir/usr/share/applications/io.github.david_dorner.FFXIVTimelineReborn.desktop"
+install -Dm644 "$lin/io.github.david_dorner.FFXIVTimelineReborn.desktop" "$appdir/io.github.david_dorner.FFXIVTimelineReborn.desktop"
+install -Dm644 "$lin/io.github.david_dorner.FFXIVTimelineReborn.metainfo.xml" "$appdir/usr/share/metainfo/io.github.david_dorner.FFXIVTimelineReborn.appdata.xml"
 cp -R "$lin/icons" "$appdir/usr/share/icons"
-install -Dm644 "$lin/icons/hicolor/256x256/apps/app.ffxivtimeline.png" "$appdir/app.ffxivtimeline.png"
-ln -s app.ffxivtimeline.png "$appdir/.DirIcon"
+install -Dm644 "$lin/icons/hicolor/256x256/apps/io.github.david_dorner.FFXIVTimelineReborn.png" "$appdir/io.github.david_dorner.FFXIVTimelineReborn.png"
+ln -s io.github.david_dorner.FFXIVTimelineReborn.png "$appdir/.DirIcon"
 install -Dm644 "$root/LICENSE" "$appdir/usr/share/licenses/ffxiv-timeline/LICENSE"
 for f in "$root"/crates/app/assets/fonts/OFL-*.txt; do
   install -Dm644 "$f" "$appdir/usr/share/licenses/ffxiv-timeline/$(basename "$f")"
@@ -79,10 +79,7 @@ chmod +x "$appdir/AppRun"
 
 asset="FFXIV-Timeline_${version}_${arch}.AppImage"
 # The tool is itself an AppImage; extract-and-run avoids needing FUSE here.
-# --no-appstream: appstreamcli warns that the id "app.ffxivtimeline" is not a
-# reverse-DNS name (the id is fixed by the app) and the tool treats warnings
-# as errors.
 APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$arch" "$cache/appimagetool-$arch.AppImage" \
-  --no-appstream --runtime-file "$cache/runtime-$arch" "$appdir" "$out/$asset"
+  --runtime-file "$cache/runtime-$arch" "$appdir" "$out/$asset"
 chmod +x "$out/$asset"
 echo "Built $out/$asset"

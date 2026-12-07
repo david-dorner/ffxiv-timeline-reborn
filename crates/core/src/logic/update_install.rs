@@ -282,7 +282,15 @@ pub enum AppImageUpdate {
 /// Decides how a Linux copy is updated from the `APPIMAGE` environment value (the path of the
 /// running AppImage file, unset for a tar.gz or development copy) and whether its directory
 /// accepts a new file next to it (the download is renamed over the old file, which needs that).
-pub fn appimage_update_decision(appimage: Option<&str>, dir_writable: bool) -> AppImageUpdate {
+/// A Flatpak install (`in_flatpak`) is updated by Flatpak, never by the app itself.
+pub fn appimage_update_decision(
+    appimage: Option<&str>,
+    dir_writable: bool,
+    in_flatpak: bool,
+) -> AppImageUpdate {
+    if in_flatpak {
+        return AppImageUpdate::ReleasePage;
+    }
     let Some(appimage) = appimage.filter(|p| !p.is_empty()) else {
         return AppImageUpdate::ReleasePage;
     };
@@ -294,6 +302,11 @@ pub fn appimage_update_decision(appimage: Option<&str>, dir_writable: bool) -> A
         return AppImageUpdate::ReleasePage;
     }
     AppImageUpdate::Replace(PathBuf::from(appimage))
+}
+
+/// True inside a Flatpak sandbox: `FLATPAK_ID` is set there and `/.flatpak-info` exists.
+pub fn running_in_flatpak(flatpak_id: Option<&str>, info_file_exists: bool) -> bool {
+    info_file_exists || flatpak_id.is_some_and(|id| !id.is_empty())
 }
 
 /// The name the new AppImage is saved under in the directory of `appimage` before it replaces
@@ -793,12 +806,12 @@ mod tests {
     #[test]
     fn an_appimage_with_a_writable_directory_replaces_itself() {
         assert_eq!(
-            appimage_update_decision(Some("/home/me/Apps/FFXIV-Timeline.AppImage"), true),
+            appimage_update_decision(Some("/home/me/Apps/FFXIV-Timeline.AppImage"), true, false),
             AppImageUpdate::Replace(PathBuf::from("/home/me/Apps/FFXIV-Timeline.AppImage"))
         );
         // A renamed file is still the running AppImage.
         assert_eq!(
-            appimage_update_decision(Some("/opt/Timeline App"), true),
+            appimage_update_decision(Some("/opt/Timeline App"), true, false),
             AppImageUpdate::Replace(PathBuf::from("/opt/Timeline App"))
         );
     }
@@ -807,23 +820,29 @@ mod tests {
     fn everything_else_gets_the_release_page() {
         let page = AppImageUpdate::ReleasePage;
         // Not started from an AppImage (tar.gz, development build).
-        assert_eq!(appimage_update_decision(None, true), page);
-        assert_eq!(appimage_update_decision(Some(""), true), page);
-        assert_eq!(appimage_update_decision(Some("   "), true), page);
+        assert_eq!(appimage_update_decision(None, true, false), page);
+        assert_eq!(appimage_update_decision(Some(""), true, false), page);
+        assert_eq!(appimage_update_decision(Some("   "), true, false), page);
         // The value is taken verbatim, never trimmed into a different path.
         assert_eq!(
-            appimage_update_decision(Some(" /opt/timeline "), true),
+            appimage_update_decision(Some(" /opt/timeline "), true, false),
             page
         );
         // Read-only directory.
         assert_eq!(
-            appimage_update_decision(Some("/usr/bin/x.AppImage"), false),
+            appimage_update_decision(Some("/usr/bin/x.AppImage"), false, false),
             page
         );
         // Relative or directory-less paths cannot be trusted to point at the running file.
-        assert_eq!(appimage_update_decision(Some("x.AppImage"), true), page);
-        assert_eq!(appimage_update_decision(Some("./x.AppImage"), true), page);
-        assert_eq!(appimage_update_decision(Some("/"), true), page);
+        assert_eq!(
+            appimage_update_decision(Some("x.AppImage"), true, false),
+            page
+        );
+        assert_eq!(
+            appimage_update_decision(Some("./x.AppImage"), true, false),
+            page
+        );
+        assert_eq!(appimage_update_decision(Some("/"), true, false), page);
     }
 
     #[test]

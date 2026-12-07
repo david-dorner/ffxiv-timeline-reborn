@@ -16,14 +16,14 @@
 #
 # Fails when the app exits early, the screenshot is blank or the exported
 # image is missing. Environment: SMOKE_WAIT seconds to let the window draw
-# (default 12).
+# (default 12); SMOKE_TMP, the folder for the temporary files (default /tmp).
 # Each subshell sets its own display variables on purpose.
 # shellcheck disable=SC2030,SC2031
 set -euo pipefail
 
 prog="$1"; shot="$2"; fixture="${3:-}"
 wait_s="${SMOKE_WAIT:-12}"
-work="$(mktemp -d)"
+work="$(mktemp -d -p "${SMOKE_TMP:-${TMPDIR:-/tmp}}")"
 sway_pid=""
 trap '[ -z "$sway_pid" ] || kill "$sway_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 mkdir -p "$work/data" "$work/clip" "$work/rt"

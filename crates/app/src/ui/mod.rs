@@ -86,7 +86,7 @@ pub fn window_options(cx: &App, width: f32, height: f32, min: Size<gpui::Pixels>
 
 /// The desktop-file id Linux window managers match the window against.
 fn linux_app_id() -> Option<String> {
-    cfg!(target_os = "linux").then(|| "app.ffxivtimeline".to_string())
+    cfg!(target_os = "linux").then(|| "io.github.david_dorner.FFXIVTimelineReborn".to_string())
 }
 
 /// The window icon (only X11 reads it; Wayland takes the icon from the desktop file).
@@ -95,7 +95,7 @@ fn linux_window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
         return None;
     }
     const PNG: &[u8] = include_bytes!(
-        "../../../../installer/linux/icons/hicolor/128x128/apps/app.ffxivtimeline.png"
+        "../../../../installer/linux/icons/hicolor/128x128/apps/io.github.david_dorner.FFXIVTimelineReborn.png"
     );
     image::load_from_memory(PNG)
         .ok()
